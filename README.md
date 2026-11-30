@@ -94,6 +94,8 @@ flowchart LR
 
 ## 🤖 页面即工具：站内 AI 与 WebMCP
 
+<p align="center"><img src="docs/assets/ai-sidebar-demo.webp" width="100%" alt="AI 侧边栏演示：新建策略组并添加指向它的规则" /></p>
+
 ProxyManager 不再单独维护一套与前端割裂的服务端 AI 工具或外挂 MCP 插件。整个管理界面本身就是 Agent 的执行层：
 
 - **站内 AI 侧边栏（`⌘J` / `Ctrl+J`）**：在「设置 → AI 助手」填入 DeepSeek 或任意 OpenAI 兼容模型即可使用（支持思考模式流式输出，浏览器直连模型接口）。
