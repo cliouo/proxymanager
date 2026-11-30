@@ -215,3 +215,7 @@ proxymanager/
 - 致谢 [Sub-Store](https://github.com/sub-store-org/Sub-Store)（本项目最初的灵感来源，其节点算子与订阅处理思路深刻影响了 ProxyManager 的演进）以及 [mihomo](https://github.com/MetaCubeX/mihomo)（配置语义与校验规则的事实标准）。
 - 本项目仅作为代理客户端的配置管理工具，不提供任何代理服务或节点，请在遵守当地法律法规的前提下使用。
 - 开源协议：[MIT License](LICENSE)。
+
+## 💬 社区支持
+
+- [LINUX DO](https://linux.do)：交流使用经验、反馈问题与建议。
