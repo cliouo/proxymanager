@@ -100,6 +100,8 @@ export interface RequestOptions {
   text?: boolean;
   headers?: Record<string, string>;
   signal?: AbortSignal;
+  /** Max automatic retries on transient GET failures (502/503/504/429). Defaults to 2 for GET, 0 otherwise. */
+  retries?: number;
 }
 
 export function buildUrl(path: string, query?: Query): string {
@@ -116,6 +118,61 @@ export function buildUrl(path: string, query?: Query): string {
 
 /** Set while a speculative (prefetch) call starts its requests; see withLowPriority. */
 let lowPriority = false;
+
+interface ConditionalCapture {
+  etag?: string;
+  requestCount: number;
+  responseEtag?: string;
+}
+
+let activeConditional: ConditionalCapture | null = null;
+
+export class NotModifiedError extends Error {
+  readonly etag?: string;
+  constructor(etag?: string) {
+    super('Not Modified');
+    this.name = 'NotModifiedError';
+    this.etag = etag;
+  }
+}
+
+export async function withConditionalEtag<T>(
+  etag: string | undefined,
+  start: () => Promise<T>,
+): Promise<{ notModified: true; etag?: string } | { notModified: false; value: T; etag?: string }> {
+  const capture: ConditionalCapture = { etag, requestCount: 0 };
+  const previous = activeConditional;
+  activeConditional = capture;
+  let promise: Promise<T>;
+  try {
+    promise = start();
+  } finally {
+    activeConditional = previous;
+  }
+  try {
+    const value = await promise;
+    return {
+      notModified: false,
+      value,
+      etag: capture.requestCount === 1 ? capture.responseEtag : undefined,
+    };
+  } catch (error) {
+    if (error instanceof NotModifiedError) {
+      return { notModified: true, etag: error.etag ?? etag };
+    }
+    throw error;
+  }
+}
+
+export function withoutConditionalEtag<T>(start: () => T): T {
+  const previous = activeConditional;
+  activeConditional = null;
+  try {
+    return start();
+  } finally {
+    activeConditional = previous;
+  }
+}
 
 const sourceStack: string[] = [];
 let transientSource: { value: string; timer: ReturnType<typeof setTimeout>; cleanup: () => void } | null = null;
@@ -195,11 +252,42 @@ export function withLowPriority<T>(start: () => T): T {
   }
 }
 
-export function request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
-  return trackRequest(send<T>(path, options, lowPriority ? 'low' : undefined));
+const RETRYABLE_GET_STATUSES = new Set([429, 502, 503, 504]);
+
+function parseRetryAfterMs(header: string | null | undefined): number | null {
+  if (!header) return null;
+  const seconds = Number(header.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(2000, Math.round(seconds * 1000));
+  return null;
 }
 
-async function send<T>(path: string, options: RequestOptions, priority?: RequestPriority): Promise<T> {
+function sleepWithSignal(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Aborted', 'AbortError'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function request<T = unknown>(path: string, options: RequestOptions = {}): Promise<T> {
+  return trackRequest(send<T>(path, options, lowPriority ? 'low' : undefined, activeConditional));
+}
+
+async function send<T>(
+  path: string,
+  options: RequestOptions,
+  priority?: RequestPriority,
+  conditional?: ConditionalCapture | null,
+): Promise<T> {
   const key = getAdminKey();
   const headers: Record<string, string> = { Accept: 'application/json', ...options.headers };
   const source = getActiveRequestSource();
@@ -218,19 +306,72 @@ async function send<T>(path: string, options: RequestOptions, priority?: Request
     }
   }
 
-  let response: Response;
-  try {
-    response = await fetch(buildUrl(path, options.query), {
-      method: options.method ?? (body === undefined ? 'GET' : 'POST'),
-      headers,
-      body,
-      signal: options.signal,
-      cache: 'no-store',
-      ...(priority ? { priority } : {}),
-    });
-  } catch (error) {
-    if ((error as Error)?.name === 'AbortError') throw error;
-    throw new ApiError(0, '网络连接失败', '无法连接到服务器，请检查网络后重试。', [], error);
+  const method = options.method ?? (body === undefined ? 'GET' : 'POST');
+  const isConditionalGet = Boolean(conditional && method === 'GET');
+  let conditionalSlot = 0;
+  if (isConditionalGet && conditional) {
+    conditional.requestCount += 1;
+    conditionalSlot = conditional.requestCount;
+    if (
+      conditionalSlot === 1 &&
+      conditional.etag &&
+      !Object.keys(headers).some((k) => k.toLowerCase() === 'if-none-match')
+    ) {
+      headers['If-None-Match'] = conditional.etag;
+    }
+  }
+
+  const url = buildUrl(path, options.query);
+  const maxRetries =
+    options.retries !== undefined
+      ? Math.max(0, options.retries)
+      : method === 'GET' && path !== '/health' && path !== '/api/v1/health'
+        ? 2
+        : 0;
+
+  let response!: Response;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body,
+        signal: options.signal,
+        cache: 'no-store',
+        ...(priority ? { priority } : {}),
+      });
+    } catch (error) {
+      if ((error as Error)?.name === 'AbortError') throw error;
+      if (attempt < maxRetries && !options.signal?.aborted) {
+        const base = 250 * 2 ** attempt;
+        const delay = Math.round(base * (0.75 + Math.random() * 0.5));
+        await sleepWithSignal(delay, options.signal);
+        continue;
+      }
+      throw new ApiError(0, '网络连接失败', '无法连接到服务器，请检查网络后重试。', [], error);
+    }
+
+    if (
+      attempt < maxRetries &&
+      !options.signal?.aborted &&
+      RETRYABLE_GET_STATUSES.has(response.status)
+    ) {
+      const retryAfter = parseRetryAfterMs(response.headers?.get?.('retry-after'));
+      const base = 250 * 2 ** attempt;
+      const delay = retryAfter ?? Math.round(base * (0.75 + Math.random() * 0.5));
+      await response.body?.cancel?.().catch(() => undefined);
+      await sleepWithSignal(delay, options.signal);
+      continue;
+    }
+    break;
+  }
+
+  const responseEtag = response.headers?.get?.('etag') ?? undefined;
+  if (response.status === 304) {
+    if (conditional && conditionalSlot === 1) {
+      conditional.responseEtag = responseEtag ?? conditional.etag;
+    }
+    throw new NotModifiedError(responseEtag ?? conditional?.etag);
   }
 
   if (response.status === 204) return null as T;
@@ -253,6 +394,13 @@ async function send<T>(path: string, options: RequestOptions, priority?: Request
       typeof problem.title === 'string' ? problem.title : `请求失败（${response.status}）`;
     const detail = typeof problem.detail === 'string' ? problem.detail : undefined;
     throw new ApiError(response.status, title, detail, normaliseIssues(problem.errors), json);
+  }
+  if (conditional) {
+    if (conditionalSlot === 1 && conditional.requestCount === 1) {
+      conditional.responseEtag = responseEtag;
+    } else {
+      conditional.responseEtag = undefined;
+    }
   }
   return json as T;
 }

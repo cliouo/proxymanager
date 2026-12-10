@@ -1,6 +1,6 @@
 import { parse, stringify } from 'yaml';
 import { ProblemDetailsError } from '@/lib/http/problem';
-import { readCapped } from '@/lib/net/safeFetch';
+import { readCapped } from '@/lib/net/readCapped';
 import { applyOperators, type ClashProxy } from '@/lib/proxies/operators';
 import { isSubscriptionInfoNodeName, subscriptionTrafficFromNodes } from '@/lib/proxies/infoNodes';
 import { withRawIdentity, type OrdinalResolver, type RecognitionRule } from '@/lib/proxies/naming';
@@ -64,6 +64,15 @@ const FETCH_TIMEOUT_MS = 15_000;
 const MAX_SUBSCRIPTION_REDIRECTS = 5;
 /** Browser/manual uploads are capped separately at 4 MiB by their input boundary. */
 const MAX_SUBSCRIPTION_BODY_BYTES = MAX_REMOTE_SUBSCRIPTION_BODY_BYTES;
+/**
+ * Warm-isolate singleflight map for ordinary serving fetches (`!noCache && writeCache`).
+ * Preflight/preview calls (`writeCache: false`), `noCache=1`, `rawSnapshot`, and
+ * custom-timeout fetches NEVER join or populate this map so side-effect-free
+ * preflights can never leak into serving cache state.
+ */
+const inflightRemoteFetches = new Map<string, Promise<RawResolved>>();
+/** Quick structural pre-check before attempting a full YAML parse on URI/base64 blobs. */
+const MAY_HAVE_YAML_PROXIES_KEY = /(?:^|[\s{,?])['"]?proxies['"]?(?:\s*:|\s*\r?\n\s*:)/m;
 
 export interface FetchSubscriptionResult {
   /** Normalised Clash provider YAML: `proxies:` block only. */
@@ -326,11 +335,6 @@ export async function resolveSubscriptionContent(
     () => subscriptionIdentity(sub),
   );
   if (!sub.operators || sub.operators.length === 0) {
-    // The envelope is attached at the raw boundary and stripped at the YAML
-    // serialisation boundary — the string output is byte-identical either way
-    // (symbols never serialise), while the object-level consumers of
-    // resolveSubscriptionProxies keep the immutable raw identity.
-    void raw.getProxies().map((p) => withRawIdentity(p, subscriptionIdentity(sub)));
     return {
       yaml: raw.getYaml(),
       traffic: raw.traffic,
@@ -707,6 +711,12 @@ async function resolveUnmarkedSubscriptionRaw(
   //     skip this member; direct/unbound resolution fails).
   const recordHealth = options.recordHealth ?? options.writeCache !== false;
   const attemptedAt = Date.now();
+  const useSingleflight =
+    !options.noCache &&
+    options.writeCache !== false &&
+    !options.rawSnapshot &&
+    options.timeoutMs === undefined;
+  const singleflightKey = useSingleflight ? `${cacheKey}\0${deferUniqueNames ? '1' : '0'}` : null;
   try {
     const fetchFresh = () => fetchSubscriptionInternal(sub.url!, {
       userAgent: subscriptionUserAgent(sub),
@@ -715,10 +725,29 @@ async function resolveUnmarkedSubscriptionRaw(
       deferUniqueNames: options.rawSnapshot ? true : deferUniqueNames,
       keepInfoNodes: sub.keep_info_nodes,
     });
-    let pending = options.rawSnapshot?.entries.get(options.rawSnapshot.key);
-    if (!pending) {
+    let pending: Promise<RawResolved> | undefined;
+    let joinedSingleflight = false;
+    if (options.rawSnapshot) {
+      pending = options.rawSnapshot.entries.get(options.rawSnapshot.key);
+      if (!pending) {
+        pending = fetchFresh();
+        options.rawSnapshot.entries.set(options.rawSnapshot.key, pending);
+      }
+    } else if (singleflightKey !== null) {
+      pending = inflightRemoteFetches.get(singleflightKey);
+      if (pending) {
+        joinedSingleflight = true;
+      } else {
+        const created = fetchFresh().finally(() => {
+          if (inflightRemoteFetches.get(singleflightKey) === created) {
+            inflightRemoteFetches.delete(singleflightKey);
+          }
+        });
+        inflightRemoteFetches.set(singleflightKey, created);
+        pending = created;
+      }
+    } else {
       pending = fetchFresh();
-      options.rawSnapshot?.entries.set(options.rawSnapshot.key, pending);
     }
     const fresh = await pending;
     if (options.rawSnapshot && !deferUniqueNames) {
@@ -738,7 +767,9 @@ async function resolveUnmarkedSubscriptionRaw(
       fetched_at: Date.now(),
     };
     // Keep the entry around long enough to back stale-on-error reads.
-    if (options.writeCache !== false) {
+    // Coalesced singleflight followers skip the duplicate Redis write since the
+    // leader writes the exact same payload.
+    if (options.writeCache !== false && !joinedSingleflight) {
       await setFetchCache(
         cacheKey,
         entry,
@@ -1237,32 +1268,39 @@ function normaliseToClashProxies(
     throw new SubscriptionContentValidationError({ kind: 'content_empty' });
   }
 
-  // 1) Clash YAML with a `proxies:` array
-  const fromYaml = tryExtractProxiesFromYaml(cleaned);
-  if (fromYaml) {
-    const proxies = validateProviderProxyList(select(fromYaml), deferUniqueNames);
-    return { proxies, proxyCount: proxies.length };
-  }
-
-  // P3-12: the body may itself be base64 of a FULL Clash YAML (`proxies:`
-  // block), not just a URI list — decode once and reuse it for both the YAML
-  // and URI-list paths. (A base64 blob parses as a YAML scalar string, so the
-  // plain-YAML check above never trips on it.)
-  const decoded = tryBase64Decode(cleaned);
-  if (decoded) {
-    const fromDecodedYaml = tryExtractProxiesFromYaml(decoded);
-    if (fromDecodedYaml) {
-      const proxies = validateProviderProxyList(select(fromDecodedYaml), deferUniqueNames);
+  // 1) Clash YAML with a `proxies:` array — pre-check for a `proxies` key
+  //    so raw base64 and URI-list bodies skip wasted full YAML parses.
+  if (MAY_HAVE_YAML_PROXIES_KEY.test(cleaned)) {
+    const fromYaml = tryExtractProxiesFromYaml(cleaned);
+    if (fromYaml) {
+      const proxies = validateProviderProxyList(select(fromYaml), deferUniqueNames);
       return { proxies, proxyCount: proxies.length };
     }
   }
 
-  // 2) Line-delimited proxy URIs — optionally wrapped in base64
-  let uriText = cleaned;
-  if (!looksLikeProxyUriList(uriText) && decoded && looksLikeProxyUriList(decoded)) {
-    uriText = decoded;
+  // 2) Plain line-delimited proxy URIs — sniff BEFORE base64 decoding so
+  //    plain URI lists skip both YAML parsing and base64 scanning.
+  let uriText: string | null = looksLikeProxyUriList(cleaned) ? cleaned : null;
+
+  // P3-12: the body may itself be base64 of a FULL Clash YAML (`proxies:`
+  // block) or of a URI list — decode once and reuse it for both paths.
+  if (uriText === null) {
+    const decoded = tryBase64Decode(cleaned);
+    if (decoded) {
+      if (MAY_HAVE_YAML_PROXIES_KEY.test(decoded)) {
+        const fromDecodedYaml = tryExtractProxiesFromYaml(decoded);
+        if (fromDecodedYaml) {
+          const proxies = validateProviderProxyList(select(fromDecodedYaml), deferUniqueNames);
+          return { proxies, proxyCount: proxies.length };
+        }
+      }
+      if (looksLikeProxyUriList(decoded)) {
+        uriText = decoded;
+      }
+    }
   }
-  if (looksLikeProxyUriList(uriText)) {
+
+  if (uriText !== null) {
     const { proxies, errors } = parseProxyUriList(uriText);
     // P-FFP v1 tolerant URI-list policy: a handful of broken/unknown lines is
     // common exporter noise. Keep every parsable node and only fail closed

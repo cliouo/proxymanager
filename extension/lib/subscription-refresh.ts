@@ -32,7 +32,8 @@ interface SessionRule {
     }>;
   };
   condition: {
-    regexFilter: string;
+    urlFilter?: string;
+    regexFilter?: string;
     resourceTypes: ["xmlhttprequest"];
     initiatorDomains: [string];
   };
@@ -105,11 +106,20 @@ export function escapeDnrRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+const DNR_URL_FILTER_SPECIAL_RE = /[*^|]/;
+
 export function buildUserAgentSessionRule(
   url: string,
   userAgent: string,
   extensionId: string,
 ): SessionRule {
+  // Prefer DNR `urlFilter: |url|` to avoid Chrome's 2 KiB regexFilter engine
+  // complexity ceiling on long subscription URLs. Fall back to anchored
+  // `regexFilter` only when the URL contains DNR urlFilter wildcard/anchor chars.
+  const matchCondition = DNR_URL_FILTER_SPECIAL_RE.test(url)
+    ? { regexFilter: `^${escapeDnrRegex(url)}$` }
+    : { urlFilter: `|${url}|` };
+
   return {
     id: DNR_USER_AGENT_RULE_ID,
     priority: 1,
@@ -120,7 +130,7 @@ export function buildUserAgentSessionRule(
       ],
     },
     condition: {
-      regexFilter: `^${escapeDnrRegex(url)}$`,
+      ...matchCondition,
       resourceTypes: ["xmlhttprequest"],
       initiatorDomains: [extensionId],
     },
@@ -480,6 +490,22 @@ export function refreshSubscriptionLocally(
 
 export async function cleanupSubscriptionRefreshRules(): Promise<void> {
   await cleanupUserAgentRule(defaultDependencies().updateSessionRules);
+}
+
+/**
+ * Remove any orphaned DNR session rule left behind by a previous crashed SW
+ * instance, serialized through `refreshQueue` so it can never race an incoming
+ * refresh on the same wakeup.
+ */
+export function cleanupOrphanUserAgentRuleOnStartup(
+  cleanup: () => Promise<void> = cleanupSubscriptionRefreshRules,
+): Promise<void> {
+  const result = refreshQueue.then(() => cleanup().catch(() => undefined));
+  refreshQueue = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
 }
 
 type LifecycleListenerRegistrar = (listener: () => void) => void;

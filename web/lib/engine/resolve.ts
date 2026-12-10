@@ -864,10 +864,11 @@ async function resolveConfigInternal(
     );
   }
 
+  const baseRuleSetRefs = readBaseRuleSetReferences(doc);
   const referencedRuleSets = referencedProviderNames(
     rules.filter((rule) => rule.enabled !== false),
   );
-  for (const name of readBaseRuleSetReferences(doc)) {
+  for (const name of baseRuleSetRefs) {
     referencedRuleSets.add(name);
   }
   const availableRuleSets = new Set((opts.providers ?? []).map((provider) => provider.name));
@@ -882,7 +883,7 @@ async function resolveConfigInternal(
     );
   }
 
-  const rendered = renderBase(expandedContent, rules, opts);
+  const rendered = renderBase(expandedContent, rules, { ...opts, baseRuleSetRefs });
   validateFinalRenderedConfig(rendered.content);
 
   const nodeNames: string[] = [];
@@ -1662,12 +1663,21 @@ function validateFinalProxyDocument(doc: ReturnType<typeof parseDocument>): void
  * document is a final rendered config too, and must clear the exact same bar —
  * there is deliberately no second, weaker validator for devices.
  */
-export function validateFinalRenderedConfig(content: string): void {
-  let doc: ReturnType<typeof parseDocument>;
-  try {
-    doc = parseBaseDocument(content);
-  } catch {
-    throw new Error('Full config render rejected: the final YAML document is invalid.');
+export type ParsedBaseDocument = ReturnType<typeof parseBaseDocument>;
+
+export function validateFinalRenderedConfig(
+  content: string,
+  preParsedDoc?: ParsedBaseDocument,
+): void {
+  let doc: ParsedBaseDocument;
+  if (preParsedDoc !== undefined) {
+    doc = preParsedDoc;
+  } else {
+    try {
+      doc = parseBaseDocument(content);
+    } catch {
+      throw new Error('Full config render rejected: the final YAML document is invalid.');
+    }
   }
   const root = doc.toJSON() as Record<string, unknown>;
 
@@ -1731,7 +1741,12 @@ export function validateFinalRenderedConfig(content: string): void {
   const dialerTargets = new Set([...groupMemberTargets, 'GLOBAL']);
   const concreteFallbackTargets = new Set([...FIXED_BUILTIN_PROXY_NAMES, ...proxyNames]);
   const dependencyEdges = new Map<string, string[]>();
-  for (const name of proxyNames) dependencyEdges.set(name, []);
+  const dialerProxyNames: string[] = [];
+  for (const proxy of proxies) {
+    const proxyName = proxy.name as string;
+    dependencyEdges.set(proxyName, []);
+    if (Object.hasOwn(proxy, 'dialer-proxy')) dialerProxyNames.push(proxyName);
+  }
 
   for (const group of groups) {
     const name = group.name as string;
@@ -1779,17 +1794,22 @@ export function validateFinalRenderedConfig(content: string): void {
     ) {
       throw new Error('Full config render rejected: a proxy-group has no final member source.');
     }
-    if (includeAllProxies) {
-      compileFinalGroupRegexList(group.filter, 'filter');
-      for (const proxyName of proxyNames) {
+    if (includeAllProxies && dialerProxyNames.length > 0) {
+      // `group.filter` / `group['exclude-filter']` were already validated in
+      // `validateFinalProxyGroupShape` above. A proxy without `dialer-proxy`
+      // has out-degree 0 and can never lie on a directed cycle, so only edges
+      // to proxies carrying `dialer-proxy` can close a dependency loop.
+      const literalFilter = parseLiteralGroupFilter(group.filter);
+      const excludedLiterals = parseAnchoredLiteralExcludes(group['exclude-filter']);
+      for (const proxyName of dialerProxyNames) {
         // A JS negative match is not generally proof that regexp2 also rejects
         // the name (notably \w/\d/\b and Unicode case folding). Only shrink the
         // dependency graph for the trivial literal subset; otherwise add the
         // conservative edge so a real fixed-Mihomo cycle cannot hide behind an
         // engine-semantic difference.
         if (
-          !canProveLiteralGroupFilterMiss(group.filter, proxyName) &&
-          !canProveAnchoredLiteralExcludeMatch(group['exclude-filter'], proxyName)
+          !canProveParsedLiteralGroupFilterMiss(literalFilter, proxyName) &&
+          !excludedLiterals.has(proxyName)
         ) {
           dependencies.push(proxyName);
         }
@@ -1842,31 +1862,63 @@ export function validateFinalRenderedConfig(content: string): void {
   );
 }
 
-function canProveLiteralGroupFilterMiss(value: unknown, proxyName: string): boolean {
-  if (typeof value !== 'string' || value === '') return false;
+const ASCII_ONLY_RE = /^[\x00-\x7F]+$/u;
+const LITERAL_FILTER_INLINE_RE = /^\(\?([a-zA-Z]+)\)/u;
+const LITERAL_FILTER_META_RE = /[\\^$.*+?()[\]{}|]/u;
+const ESCAPABLE_REGEX_CHARS = new Set('.*+?^${}()|[]\\');
+
+interface ParsedLiteralFilterPattern {
+  text: string;
+  lowerText: string;
+  caseInsensitive: boolean;
+}
+
+function parseLiteralGroupFilter(value: unknown): ParsedLiteralFilterPattern[] | null {
+  if (typeof value !== 'string' || value === '') return null;
   const patterns = value.split('`');
+  const parsed: ParsedLiteralFilterPattern[] = [];
   for (let pattern of patterns) {
     let caseInsensitive = false;
-    const inline = /^\(\?([a-zA-Z]+)\)/u.exec(pattern);
+    const inline = LITERAL_FILTER_INLINE_RE.exec(pattern);
     if (inline) {
-      if (inline[1] !== 'i') return false;
+      if (inline[1] !== 'i') return null;
       caseInsensitive = true;
       pattern = pattern.slice(inline[0].length);
     }
     // Any metacharacter makes this a real regex whose negative result is not
     // used to remove a security-relevant graph edge.
-    if (pattern === '' || /[\\^$.*+?()[\]{}|]/u.test(pattern)) return false;
-    if (caseInsensitive) {
-      if (!/^[\x00-\x7F]+$/u.test(pattern) || !/^[\x00-\x7F]+$/u.test(proxyName)) {
-        return false;
-      }
-      if (proxyName.toLowerCase().includes(pattern.toLowerCase())) return false;
-    } else if (proxyName.includes(pattern)) {
+    if (pattern === '' || LITERAL_FILTER_META_RE.test(pattern)) return null;
+    if (caseInsensitive && !ASCII_ONLY_RE.test(pattern)) return null;
+    parsed.push({
+      text: pattern,
+      lowerText: caseInsensitive ? pattern.toLowerCase() : pattern,
+      caseInsensitive,
+    });
+  }
+  return parsed;
+}
+
+function canProveParsedLiteralGroupFilterMiss(
+  patterns: ParsedLiteralFilterPattern[] | null,
+  proxyName: string,
+): boolean {
+  if (patterns === null) return false;
+  let proxyAscii: boolean | undefined;
+  let proxyLower: string | undefined;
+  for (const pattern of patterns) {
+    if (pattern.caseInsensitive) {
+      proxyAscii ??= ASCII_ONLY_RE.test(proxyName);
+      if (!proxyAscii) return false;
+      proxyLower ??= proxyName.toLowerCase();
+      if (proxyLower.includes(pattern.lowerText)) return false;
+    } else if (proxyName.includes(pattern.text)) {
       return false;
     }
   }
   return true;
 }
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
 
 /**
  * Positive proof for the exact anchored literal patterns generated by
@@ -1874,17 +1926,21 @@ function canProveLiteralGroupFilterMiss(value: unknown, proxyName: string): bool
  * regexp2 and ECMAScript can disagree on character classes/case folding. This
  * parser accepts only `^literal$` alternatives with escaped metacharacters.
  */
-function canProveAnchoredLiteralExcludeMatch(value: unknown, proxyName: string): boolean {
-  if (typeof value !== 'string' || value === '') return false;
+function parseAnchoredLiteralExcludes(value: unknown): ReadonlySet<string> {
+  if (typeof value !== 'string' || value === '') return EMPTY_STRING_SET;
+  let excluded: Set<string> | undefined;
   for (const pattern of value.split('`')) {
     const alternatives = splitUnescapedAlternatives(pattern);
     if (alternatives === null) continue;
     for (const alternative of alternatives) {
       const literal = decodeAnchoredRegexLiteral(alternative);
-      if (literal === proxyName) return true;
+      if (literal !== null) {
+        excluded ??= new Set<string>();
+        excluded.add(literal);
+      }
     }
   }
-  return false;
+  return excluded ?? EMPTY_STRING_SET;
 }
 
 function splitUnescapedAlternatives(pattern: string): string[] | null {
@@ -1911,16 +1967,15 @@ function decodeAnchoredRegexLiteral(pattern: string): string | null {
   if (!pattern.startsWith('^') || !pattern.endsWith('$') || pattern.length < 2) return null;
   const body = pattern.slice(1, -1);
   let literal = '';
-  const escapable = new Set('.*+?^${}()|[]\\');
   for (let index = 0; index < body.length; index += 1) {
     const character = body[index];
     if (character === '\\') {
       const next = body[index + 1];
-      if (next === undefined || !escapable.has(next)) return null;
+      if (next === undefined || !ESCAPABLE_REGEX_CHARS.has(next)) return null;
       literal += next;
       index += 1;
     } else {
-      if (escapable.has(character)) return null;
+      if (ESCAPABLE_REGEX_CHARS.has(character)) return null;
       literal += character;
     }
   }

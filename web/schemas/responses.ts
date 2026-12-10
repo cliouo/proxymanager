@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { BaseConfigSchema, BaseValidationResultSchema } from './base';
 import { RuleSetMetaSchema, RuleSetSchema } from './ruleSet';
 import { SubscriptionAdminViewSchema } from './subscription';

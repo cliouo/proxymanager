@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { parse as parseYaml } from 'yaml';
 import { ipLiteralFamily } from '@/lib/net/ipLiteral';
 import { compileGoRegex } from '@/lib/proxies/filterMatch';

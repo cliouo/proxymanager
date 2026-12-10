@@ -3,8 +3,9 @@
 import { Suspense, useEffect, useRef, useState } from 'react';
 import { useRouter, useSearchParams } from 'next/navigation';
 import { ArrowRight, Eye, EyeOff, KeyRound, ShieldCheck } from 'lucide-react';
-import { ApiError, clearAdminKey, getAdminKey, request, setAdminKey } from '@/ui/data/api';
-import { clearQueries } from '@/ui/data/query';
+import { ApiError, clearAdminKey, getAdminKey, setAdminKey } from '@/ui/data/api';
+import { keys } from '@/ui/data/hooks';
+import { clearQueries, setQueryData } from '@/ui/data/query';
 import { Button, Input } from '@/ui/primitives';
 import { Wordmark } from '@/ui/viz/logo';
 import { RouteArt } from '@/ui/viz/route-art';
@@ -51,9 +52,12 @@ function LoginForm() {
         throw new ApiError(500, '服务器配置异常', body?.detail, [], null);
       }
       if (!response.ok) throw new ApiError(response.status, `登录失败（${response.status}）`, undefined, [], null);
+      const payload = (await response.json().catch(() => null)) as { data?: unknown } | null;
       clearQueries();
       setAdminKey(value);
-      await request('/setup/status').catch(() => undefined);
+      if (payload && 'data' in payload && payload.data !== undefined) {
+        setQueryData(keys.setup, payload.data);
+      }
       router.replace(next);
     } catch (err) {
       clearAdminKey();

@@ -16,7 +16,7 @@ const CORS_HEADERS = {
   'access-control-allow-origin': '*',
   'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   'access-control-allow-headers':
-    'Authorization, Content-Type, If-Match, X-Fetch-Identity-Revision, X-Source',
+    'Authorization, Content-Type, Idempotency-Key, If-Match, If-None-Match, X-Fetch-Identity-Revision, X-Source',
   'access-control-expose-headers': 'ETag, X-Build-Id, Location',
   'access-control-max-age': '86400',
 } as const;

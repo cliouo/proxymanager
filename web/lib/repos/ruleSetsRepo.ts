@@ -34,12 +34,31 @@ export async function listRuleSets(): Promise<RuleSet[]> {
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+/** Read meta + standalone content atomically via MULTI/EXEC when available. */
+async function readMetaAndContentAtomic(
+  id: string,
+): Promise<[RuleSet | null, string | null]> {
+  const redis = getRedis();
+  const tx = typeof redis.multi === 'function' ? redis.multi() : null;
+  if (
+    tx &&
+    typeof (tx as { hget?: unknown }).hget === 'function' &&
+    typeof (tx as { get?: unknown }).get === 'function'
+  ) {
+    return tx
+      .hget(REDIS_KEYS.ruleSets, id)
+      .get(REDIS_KEYS.ruleSetContent(id))
+      .exec<[RuleSet | null, string | null]>();
+  }
+  return Promise.all([
+    redis.hget<RuleSet>(REDIS_KEYS.ruleSets, id),
+    redis.get<string>(REDIS_KEYS.ruleSetContent(id)),
+  ]);
+}
+
 /** Full record: meta from the hash + content from its standalone key. */
 export async function getRuleSet(id: string): Promise<RuleSet | null> {
-  const [meta, stored] = await Promise.all([
-    getRedis().hget<RuleSet>(REDIS_KEYS.ruleSets, id),
-    getRedis().get<string>(REDIS_KEYS.ruleSetContent(id)),
-  ]);
+  const [meta, stored] = await readMetaAndContentAtomic(id);
   if (!meta) return null;
   // Unmigrated legacy field → content key absent → use the embedded body.
   return { ...meta, content: stored ?? meta.content ?? '' };
@@ -47,10 +66,7 @@ export async function getRuleSet(id: string): Promise<RuleSet | null> {
 
 /** Just the body. null = rule-set doesn't exist (an empty body returns ''). */
 export async function getRuleSetContent(id: string): Promise<string | null> {
-  const [meta, stored] = await Promise.all([
-    getRedis().hget<RuleSet>(REDIS_KEYS.ruleSets, id),
-    getRedis().get<string>(REDIS_KEYS.ruleSetContent(id)),
-  ]);
+  const [meta, stored] = await readMetaAndContentAtomic(id);
   if (stored !== null) return stored;
   if (!meta) return null;
   return meta.content ?? '';

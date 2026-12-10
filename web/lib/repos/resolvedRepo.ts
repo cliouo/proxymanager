@@ -79,8 +79,25 @@ export async function setResolvedSnapshot(
   snapshot: ResolvedSnapshot,
 ): Promise<void> {
   const redis = getRedis();
+  // Bundle HSET + whole-hash GC EX into one Upstash HTTP roundtrip (per-field
+  // TTL isn't available on Upstash hashes).
+  if (typeof redis.pipeline === 'function') {
+    await redis
+      .pipeline()
+      .hset(REDIS_KEYS.resolvedSnapshot, { [profileId]: snapshot })
+      .expire(REDIS_KEYS.resolvedSnapshot, SNAPSHOT_TTL_SECONDS)
+      .exec();
+    return;
+  }
+  if (typeof redis.multi === 'function') {
+    await redis
+      .multi()
+      .hset(REDIS_KEYS.resolvedSnapshot, { [profileId]: snapshot })
+      .expire(REDIS_KEYS.resolvedSnapshot, SNAPSHOT_TTL_SECONDS)
+      .exec();
+    return;
+  }
   await redis.hset(REDIS_KEYS.resolvedSnapshot, { [profileId]: snapshot });
-  // Whole-hash GC EX (per-field TTL isn't available on Upstash hashes).
   await redis.expire(REDIS_KEYS.resolvedSnapshot, SNAPSHOT_TTL_SECONDS);
 }
 

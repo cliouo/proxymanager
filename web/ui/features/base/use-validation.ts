@@ -29,15 +29,24 @@ export interface Validation {
   retry: () => void;
 }
 
-export function useBaseValidation(profileId: string, content: string, enabled: boolean): Validation {
+export function useBaseValidation(
+  profileId: string,
+  content: string,
+  enabled: boolean,
+  saved?: { content: string; anchors: string[]; policies: string[] } | null,
+): Validation {
   const deferred = useDeferredValue(content);
-  const syntax = useMemo(() => (enabled ? checkYamlSyntax(deferred) : null), [deferred, enabled]);
+  const isUnmodifiedSaved = Boolean(saved && content === saved.content);
+  const syntax = useMemo(
+    () => (enabled && !isUnmodifiedSaved ? checkYamlSyntax(deferred) : null),
+    [deferred, enabled, isUnmodifiedSaved],
+  );
   const [server, setServer] = useState<ServerResult | null>(null);
   const [lastResult, setLastResult] = useState<BaseValidationResult | undefined>(undefined);
   const [nonce, setNonce] = useState(0);
 
   useEffect(() => {
-    if (!enabled || syntax) return;
+    if (!enabled || syntax || (isUnmodifiedSaved && nonce === 0)) return;
     const controller = new AbortController();
     const timer = window.setTimeout(async () => {
       try {
@@ -63,12 +72,21 @@ export function useBaseValidation(profileId: string, content: string, enabled: b
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [deferred, enabled, syntax, profileId, nonce]);
+  }, [deferred, enabled, syntax, profileId, nonce, isUnmodifiedSaved]);
 
   const retry = () => setNonce((n) => n + 1);
 
   if (!enabled) return { status: 'checking', syntax: null, lastResult, retry };
   if (!content.trim()) return { status: 'empty', syntax: null, lastResult, retry };
+  if (isUnmodifiedSaved && nonce === 0 && saved) {
+    const savedResult: BaseValidationResult = {
+      valid: true,
+      anchors: saved.anchors,
+      policies: saved.policies,
+      orphans: [],
+    };
+    return { status: 'valid', syntax: null, result: savedResult, lastResult: lastResult ?? savedResult, retry };
+  }
   if (syntax && deferred === content) return { status: 'syntax', syntax, lastResult, retry };
   const current = server && server.content === content ? server : null;
   if (!current) return { status: 'checking', syntax: null, lastResult, retry };

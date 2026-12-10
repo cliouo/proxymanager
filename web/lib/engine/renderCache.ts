@@ -19,7 +19,25 @@ import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { listProxyGroupTemplates } from '@/lib/repos/proxyGroupTemplatesRepo';
 import { listRules } from '@/lib/repos/rulesRepo';
 import { listRuleSets } from '@/lib/repos/ruleSetsRepo';
-import { listSubscriptions } from '@/lib/repos/subscriptionsRepo';
+import { listSubscriptions, type SubscriptionFilter } from '@/lib/repos/subscriptionsRepo';
+import type { Profile } from '@/schemas';
+
+/**
+ * Non-enumerable handoff symbol so routes that already fetched the profile
+ * record for auth/template gating can pass it to renderProfileConfig /
+ * renderDeviceConfig without changing the enumerable options shape.
+ */
+const PRELOADED_PROFILE = Symbol.for('proxymanager.preloadedProfile');
+
+function getPreloadedProfile(opts: RenderProfileOptions): Profile | undefined {
+  const candidate = (opts as Record<PropertyKey, unknown>)[PRELOADED_PROFILE];
+  return candidate && typeof candidate === 'object' ? (candidate as Profile) : undefined;
+}
+
+function jitteredRetryDelay(): Promise<void> {
+  const delayMs = 15 + Math.floor(Math.random() * 31);
+  return new Promise((resolve) => setTimeout(resolve, delayMs));
+}
 
 const REPAIR_INVALID_CONFIG_VERSION = `
 local current = redis.call('GET', KEYS[1])
@@ -111,10 +129,19 @@ export async function renderProfileConfig(
   profileName: string,
   opts: RenderProfileOptions = {},
 ): Promise<RenderProfileResult> {
+  const preloaded = getPreloadedProfile(opts);
   for (let attempt = 0; attempt < RENDER_SNAPSHOT_ATTEMPTS; attempt++) {
     const version = await captureVersion();
-    const result = await renderProfileSnapshot(profileName, opts, version);
+    const initialProfile =
+      attempt === 0 &&
+      preloaded &&
+      preloaded.name === profileName &&
+      (opts.expectedProfileId === undefined || preloaded.id === opts.expectedProfileId)
+        ? preloaded
+        : undefined;
+    const result = await renderProfileSnapshot(profileName, opts, version, initialProfile);
     if (await versionIsCurrent(version)) return result;
+    if (attempt + 1 < RENDER_SNAPSHOT_ATTEMPTS) await jitteredRetryDelay();
   }
   throw ProblemDetailsError.preconditionFailed('配置正在更新，请稍后重试。');
 }
@@ -124,8 +151,9 @@ async function renderProfileSnapshot(
   profileName: string,
   opts: RenderProfileOptions,
   version: number,
+  knownProfile?: Profile,
 ): Promise<RenderProfileResult> {
-  const profileRecord = await getProfileByName(profileName);
+  const profileRecord = knownProfile ?? (await getProfileByName(profileName));
   if (!profileRecord) {
     if (profileName === 'default') {
       throw (opts.missingBaseError ?? defaultMissingBaseError)();
@@ -137,18 +165,65 @@ async function renderProfileSnapshot(
     throw ProblemDetailsError.notFound('Profile identity changed during the request.');
   }
 
-  const [base, rules, providers, subscriptions, proxyGroups, templates, collections] =
+  const source = profileRecord.source;
+  const directSubPromise =
+    source.type === 'subscription'
+      ? listSubscriptions({ ids: new Set([source.id]) })
+      : Promise.resolve(null);
+
+  const [base, rules, providers, proxyGroups, templates, collections, directSubs] =
     await Promise.all([
       getBase(profileRecord.id),
       listRules(profileRecord.id),
       listRuleSets(),
-      listSubscriptions(),
       listProxyGroups(profileRecord.id),
       listProxyGroupTemplates(),
       listCollections(),
+      directSubPromise,
     ]);
   if (!base) {
     throw (opts.missingBaseError ?? defaultMissingBaseError)();
+  }
+
+  // Lazy-load only subscriptions actually referenced by this profile's bound
+  // source/collection or group bindings (avoids Zod+ReDoS parsing and MGETting
+  // unbound workspace subscriptions).
+  const neededIds = new Set<string>();
+  const neededTags = new Set<string>();
+  const addCollectionRefs = (collectionId: string) => {
+    const col = collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    for (const id of col.subscription_ids) neededIds.add(id);
+    for (const tag of col.subscription_tags) neededTags.add(tag);
+  };
+  if (source.type === 'subscription') {
+    neededIds.add(source.id);
+  } else if (source.type === 'collection') {
+    addCollectionRefs(source.id);
+  }
+  for (const group of proxyGroups) {
+    if (group.kind === 'single-sub' && group.bound_subscription_id) {
+      neededIds.add(group.bound_subscription_id);
+    }
+    if (group.bound_collection_id) {
+      addCollectionRefs(group.bound_collection_id);
+    }
+  }
+
+  let subscriptions;
+  if (neededIds.size === 0 && neededTags.size === 0) {
+    subscriptions = [] as Awaited<ReturnType<typeof listSubscriptions>>;
+  } else if (
+    directSubs !== null &&
+    source.type === 'subscription' &&
+    neededTags.size === 0 &&
+    neededIds.size === 1 &&
+    neededIds.has(source.id)
+  ) {
+    subscriptions = directSubs;
+  } else {
+    const filter: SubscriptionFilter = { ids: neededIds, tags: neededTags };
+    subscriptions = await listSubscriptions(filter);
   }
 
   const resolved = await resolveConfig(base.content, rules, subscriptions, proxyGroups, templates, {
@@ -198,10 +273,17 @@ export async function renderDeviceConfig(
   deviceName: string,
   opts: RenderProfileOptions = {},
 ): Promise<RenderDeviceResult> {
+  const preloaded = getPreloadedProfile(opts);
   for (let attempt = 0; attempt < RENDER_SNAPSHOT_ATTEMPTS; attempt++) {
     // Read the generation before any profile/device/config records.
     const version = await captureVersion();
-    const profile = await getProfileByName(profileName);
+    const profile =
+      attempt === 0 &&
+      preloaded &&
+      preloaded.name === profileName &&
+      (opts.expectedProfileId === undefined || preloaded.id === opts.expectedProfileId)
+        ? preloaded
+        : await getProfileByName(profileName);
     if (!profile) throw ProblemDetailsError.notFound(`Profile "${profileName}" 不存在。`);
     if (opts.expectedProfileId !== undefined && profile.id !== opts.expectedProfileId) {
       throw ProblemDetailsError.notFound('Profile identity changed during the request.');
@@ -216,6 +298,7 @@ export async function renderDeviceConfig(
         expectedProfileId: profile.id,
       },
       version,
+      profile,
     );
     const content = buildDeviceConfig(
       shared.resolved.content,
@@ -223,7 +306,10 @@ export async function renderDeviceConfig(
       device.name,
       device.features,
     );
-    if (!(await versionIsCurrent(version))) continue;
+    if (!(await versionIsCurrent(version))) {
+      if (attempt + 1 < RENDER_SNAPSHOT_ATTEMPTS) await jitteredRetryDelay();
+      continue;
+    }
 
     return {
       ...shared,

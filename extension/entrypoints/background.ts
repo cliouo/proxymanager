@@ -16,8 +16,14 @@ import {
   backendPolicies,
 } from "@/lib/backend";
 import { clashDelay, clashPing, clashReload } from "@/lib/clash";
-import { getSettings, type Settings } from "@/lib/settings";
+import { DomainTracker, runWithConcurrency } from "@/lib/domain-tracker";
 import {
+  getSettings,
+  SETTINGS_STORAGE_KEY,
+  type Settings,
+} from "@/lib/settings";
+import {
+  cleanupOrphanUserAgentRuleOnStartup,
   refreshSubscriptionLocally,
   registerSubscriptionRefreshLifecycleCleanup,
   SubscriptionRefreshPhaseError,
@@ -31,15 +37,9 @@ import {
   type BridgeSender,
 } from "@/lib/subscription-bridge";
 
-const SKIP_SCHEMES = [
-  "chrome:",
-  "chrome-extension:",
-  "about:",
-  "edge:",
-  "devtools:",
-  "data:",
-];
-const MAX_URLS_PER_HOST = 20;
+const SPEEDTEST_TARGET_CONCURRENCY = 5;
+const SUBSCRIPTION_BRIDGE_SCRIPT_ID = "proxymanager-subscription-bridge";
+
 interface RefreshActivation {
   subscriptionId: string;
   pageOrigin: string;
@@ -108,54 +108,51 @@ function safeBridgeError(error: unknown): BridgeSafeErrorCode {
   return "outcome-ambiguous";
 }
 
-// Tab id → (hostname → list of distinct full URLs observed since the last
-// main_frame navigation). Distinctness is keyed by `origin + pathname` so
-// e.g. `/api/users?token=A` and `/api/users?token=B` collapse into one entry,
-// but `/api/users` and `/img/logo.png` remain separate. The full URL
-// (including query) is preserved so the speedtest hits the exact resource.
-const perTabHostUrls = new Map<number, Map<string, string[]>>();
-
-function recordRequest(tabId: number, urlStr: string): void {
-  if (tabId < 0) return;
-  let u: URL;
-  try {
-    u = new URL(urlStr);
-  } catch {
+/**
+ * Dynamically register the subscription-bridge content script ONLY for the
+ * configured backend origin (eliminating static `<all_urls>` document_start
+ * injection across every webpage).
+ */
+async function syncSubscriptionBridgeRegistration(): Promise<void> {
+  const scripting = browser.scripting;
+  if (!scripting?.registerContentScripts || !scripting?.unregisterContentScripts) {
     return;
   }
-  if (SKIP_SCHEMES.includes(u.protocol)) return;
-  if (!u.hostname) return;
-
-  let hostMap = perTabHostUrls.get(tabId);
-  if (!hostMap) {
-    hostMap = new Map();
-    perTabHostUrls.set(tabId, hostMap);
+  try {
+    await scripting
+      .unregisterContentScripts({ ids: [SUBSCRIPTION_BRIDGE_SCRIPT_ID] })
+      .catch(() => undefined);
+    const settings = await getSettings();
+    if (!settings.backendUrl || !settings.adminKey) return;
+    const origin = new URL(settings.backendUrl).origin;
+    await scripting.registerContentScripts([
+      {
+        id: SUBSCRIPTION_BRIDGE_SCRIPT_ID,
+        js: ["content-scripts/subscription-bridge.js"],
+        matches: [`${origin}/*`],
+        runAt: "document_start",
+        persistAcrossSessions: true,
+      },
+    ]);
+  } catch {
+    // Non-fatal if scripting registration is unavailable or backendUrl invalid.
   }
-
-  let urls = hostMap.get(u.hostname);
-  if (!urls) {
-    urls = [];
-    hostMap.set(u.hostname, urls);
-  }
-
-  const key = u.origin + u.pathname;
-  for (const existing of urls) {
-    try {
-      const e = new URL(existing);
-      if (e.origin + e.pathname === key) return;
-    } catch {
-      /* ignore */
-    }
-  }
-
-  urls.push(urlStr);
-  if (urls.length > MAX_URLS_PER_HOST) urls.shift();
 }
 
+const domainTracker = new DomainTracker({
+  storage: browser.storage?.session ?? null,
+});
+
 export default defineBackground(() => {
+  // Hydrate persisted tab domains & clean any orphaned DNR session rule from
+  // a prior crashed SW instance.
+  void domainTracker.hydrate();
+  void cleanupOrphanUserAgentRuleOnStartup();
+  void syncSubscriptionBridgeRegistration();
+
   browser.webRequest.onBeforeRequest.addListener(
     (details) => {
-      recordRequest(details.tabId, details.url);
+      domainTracker.recordRequest(details.tabId, details.url);
       return undefined;
     },
     { urls: ["<all_urls>"] },
@@ -163,17 +160,37 @@ export default defineBackground(() => {
   );
 
   browser.webNavigation?.onCommitted?.addListener?.((details) => {
-    if (details.frameId === 0) perTabHostUrls.delete(details.tabId);
+    if (details.frameId === 0) domainTracker.clearTab(details.tabId);
+  });
+
+  browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+    if (changeInfo.status === "loading" && changeInfo.url) {
+      domainTracker.clearTab(tabId);
+    }
   });
 
   browser.tabs.onRemoved.addListener((tabId: number) => {
-    perTabHostUrls.delete(tabId);
+    domainTracker.clearTab(tabId);
     removeTabActivations(tabId);
   });
 
+  browser.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === "local" && SETTINGS_STORAGE_KEY in changes) {
+      void syncSubscriptionBridgeRegistration();
+    }
+  });
+
   registerSubscriptionRefreshLifecycleCleanup(
-    (listener) => browser.runtime.onStartup.addListener(listener),
-    (listener) => browser.runtime.onInstalled.addListener(listener),
+    (listener) =>
+      browser.runtime.onStartup.addListener(() => {
+        listener();
+        void syncSubscriptionBridgeRegistration();
+      }),
+    (listener) =>
+      browser.runtime.onInstalled.addListener(() => {
+        listener();
+        void syncSubscriptionBridgeRegistration();
+      }),
     () => refreshActivations.clear(),
   );
 
@@ -197,39 +214,44 @@ export default defineBackground(() => {
   );
 });
 
+async function resolveSettings(override?: Settings): Promise<Settings> {
+  return override ?? (await getSettings());
+}
+
 async function handle(req: Request, sender?: BridgeSender): Promise<unknown> {
   switch (req.type) {
-    case "listDomains": {
-      const map = perTabHostUrls.get(req.tabId);
-      return map ? [...map.keys()].sort() : [];
-    }
-    case "listUrlsForDomain": {
-      const map = perTabHostUrls.get(req.tabId);
-      const urls = map?.get(req.domain);
-      return urls ? [...urls] : [];
-    }
+    case "listDomains":
+      return domainTracker.listDomains(req.tabId);
+    case "listUrlsForDomain":
+      return domainTracker.listUrlsForDomain(req.tabId, req.domain);
     case "clearDomains": {
-      perTabHostUrls.delete(req.tabId);
+      domainTracker.clearTab(req.tabId);
+      await domainTracker.flush();
       return null;
     }
-    case "getProfiles": return backendProfiles(await getSettings());
+    case "getProfiles":
+      return backendProfiles(await resolveSettings(req.settings));
     case "getPolicies": {
-      const settings = bindBackendTarget(await getSettings(), req.target);
+      const settings = bindBackendTarget(
+        await resolveSettings(req.settings),
+        req.target,
+      );
       return backendPolicies(settings);
     }
     case "getAnchors": {
-      const settings = bindBackendTarget(await getSettings(), req.target);
+      const settings = bindBackendTarget(
+        await resolveSettings(req.settings),
+        req.target,
+      );
       return backendAnchors(settings);
     }
     case "speedtestBatch": {
       const settings = await getSettings();
-      const results: SpeedtestForDomain[] = [];
-      for (const target of req.targets) {
-        results.push(
-          await runOneSpeedtest(settings, target.label, target.url, req.groups),
-        );
-      }
-      return results;
+      return runWithConcurrency(
+        req.targets,
+        SPEEDTEST_TARGET_CONCURRENCY,
+        (target) => runOneSpeedtest(settings, target.label, target.url, req.groups),
+      );
     }
     case "createRule": {
       const settings = bindBackendTarget(await getSettings(), req.target);
@@ -247,14 +269,10 @@ async function handle(req: Request, sender?: BridgeSender): Promise<unknown> {
       await clashReload(settings);
       return null;
     }
-    case "pingBackend": {
-      const settings = await getSettings();
-      return backendHealth(settings);
-    }
-    case "pingClash": {
-      const settings = await getSettings();
-      return clashPing(settings);
-    }
+    case "pingBackend":
+      return backendHealth(await resolveSettings(req.settings));
+    case "pingClash":
+      return clashPing(await resolveSettings(req.settings));
     case "subscriptionBridgeStatus": {
       const settings = await getSettings();
       if (!settings.backendUrl || !settings.adminKey || !sender) {

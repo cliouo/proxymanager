@@ -12,7 +12,8 @@
  */
 
 import { ipLiteralFamily } from '@/lib/net/ipLiteral';
-import { tailscaleServiceRouteKey, type TailscaleServiceRoute } from '@/schemas';
+import { tailscaleServiceRouteKey } from '@/lib/tailscale/routeKey';
+import type { TailscaleServiceRoute } from '@/schemas/device';
 
 /** One editable route row: the port is a string while the user types. */
 export interface ServiceRouteDraft {

@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { NodeFactsSchema } from './nodeFacts';
 import {
   LEGACY_DEFAULT_COMPONENTS,

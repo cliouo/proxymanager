@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useState, type ReactNode } from 'react';
+import dynamic from 'next/dynamic';
 import { usePathname, useRouter } from 'next/navigation';
 import { Button as UiButton } from '@ui-sdk/react/button';
 import {
@@ -14,17 +15,25 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { Menu as MenuIcon, Search, Sparkles } from 'lucide-react';
 import { AgentHost } from '@/ui/agent';
-import { AssistantPanel } from '@/ui/assistant/panel';
 import { navigateWithGuard } from '@/ui/features/groups/guard';
 import { FeedbackHost } from '@/ui/primitives';
 import { LogoMark } from '@/ui/viz/logo';
 import { ActivityBar } from './activity-bar';
 import { CommandPalette } from './command-palette';
 import { useHotkey } from './hotkeys';
-import { ShareDialog } from './share-dialog';
 import { Sidebar, SidebarContent } from './sidebar';
 import { ActiveLineColors, profilePath, useActiveProfile } from './scope';
 import { hydrateUiFromStorage, openAssistant, openPalette, setUi, useUi } from './state';
+
+const AssistantPanel = dynamic(
+  () => import('@/ui/assistant/panel').then((mod) => mod.AssistantPanel),
+  { ssr: false },
+);
+
+const ShareDialog = dynamic(
+  () => import('./share-dialog').then((mod) => mod.ShareDialog),
+  { ssr: false },
+);
 
 function MobileBar() {
   const [open, setOpen] = useState(false);
@@ -89,6 +98,7 @@ function GlobalHotkeys() {
 
 export function AppShell({ children }: { children: ReactNode }) {
   const assistantOpen = useUi((s) => s.assistantOpen);
+  const shareOpen = useUi((s) => s.shareOpen);
   const [wide, setWide] = useState(false);
 
   useEffect(() => {
@@ -163,13 +173,13 @@ export function AppShell({ children }: { children: ReactNode }) {
               >
                 <DialogTitle className="sr-only">AI 助手</DialogTitle>
                 <DialogDescription className="sr-only">用自然语言查看和修改配置</DialogDescription>
-                <AssistantPanel onClose={() => setUi({ assistantOpen: false })} />
+                {assistantOpen && <AssistantPanel onClose={() => setUi({ assistantOpen: false })} />}
               </DialogContent>
             </UiDialog>
           </div>
         )}
         <CommandPalette />
-        <ShareDialog />
+        {shareOpen && <ShareDialog />}
         <FeedbackHost />
         <AgentHost />
         <GlobalHotkeys />

@@ -30,7 +30,7 @@ function activatedSubscriptionId(target: EventTarget | null): string | null {
 }
 
 export default defineContentScript({
-  matches: ["<all_urls>"],
+  registration: "runtime",
   runAt: "document_start",
   main() {
     const activation = new LocalRefreshActivationGate();

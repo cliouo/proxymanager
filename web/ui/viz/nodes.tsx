@@ -1,9 +1,12 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useSyncExternalStore } from 'react';
 import { codeFromFlag, detectRegion, regionByCode, stripFlags } from '@/lib/proxies/regions';
 import { cn } from '@/ui/lib/cn';
 import { isFlagSupported } from './flag-support';
+
+const subscribeHydrated = () => () => undefined;
+const useIsClient = () => useSyncExternalStore(subscribeHydrated, () => true, () => false);
 
 export interface NodeInfo {
   name: string;
@@ -29,10 +32,8 @@ export function describeNode(name: string): NodeInfo {
 
 export function Flag({ region, className, size = 15 }: { region: string | null; className?: string; size?: number }) {
   const meta = region ? regionByCode(region) : undefined;
-  const [supported, setSupported] = useState(true);
-  useEffect(() => {
-    if (meta) setSupported(isFlagSupported(meta.emoji));
-  }, [meta]);
+  const isClient = useIsClient();
+  const supported = meta && isClient ? isFlagSupported(meta.emoji) : true;
   if (meta && !supported) {
     return (
       <span

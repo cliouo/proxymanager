@@ -211,6 +211,8 @@ const confirmStore = createStore<ConfirmRequest | null>(null);
 
 export function confirmAction(options: Omit<ConfirmRequest, 'resolve'>): Promise<boolean> {
   return new Promise((resolve) => {
+    const previous = confirmStore.get();
+    if (previous) previous.resolve(false);
     confirmStore.set({ ...options, resolve });
   });
 }

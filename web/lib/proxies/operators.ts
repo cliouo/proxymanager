@@ -100,26 +100,36 @@ function nameOf(p: ClashProxy): string {
   return typeof p.name === 'string' ? p.name : '';
 }
 
-function buildUselessRegexes(extra: string[]): RegExp[] {
+let cachedUselessRegexes: readonly RegExp[] | null = null;
+const ZH_NUMERIC_COLLATOR = new Intl.Collator('zh-Hans-CN', { numeric: true });
+
+function getPrecompiledUselessRegexes(): readonly RegExp[] {
+  // Compile separately instead of joining with `|`: overlapping fixed words
+  // such as "剩余"/"剩余流量" are linear individually, while a combined
+  // alternation is needlessly ambiguous to a backtracking engine.
+  return (cachedUselessRegexes ??= USELESS_PATTERNS.map((pattern) =>
+    compileSafeRuntimeRegex(pattern, 'i'),
+  ));
+}
+
+function buildUselessRegexes(extra: string[]): readonly RegExp[] {
+  const base = getPrecompiledUselessRegexes();
+  if (extra.length === 0) return base;
   // The schema (uselessExtraPattern) already rejects fragments that don't
   // compile or match the empty string, but legacy operators stored before that
-  // guard existed can still carry a bad fragment. Wrap each user fragment in a
-  // non-capturing group (so its internal `|` can't spill into a sibling branch)
-  // Fail closed for legacy values as well: silently skipping an unsafe fragment
-  // makes the stored pipeline behave differently from what the user configured.
-  const patterns = [...USELESS_PATTERNS];
+  // guard existed can still carry a bad fragment. Fail closed for legacy values
+  // as well: silently skipping an unsafe fragment makes the stored pipeline
+  // behave differently from what the user configured.
+  const regexes: RegExp[] = [...base];
   for (const e of extra) {
     if (e.trim().length === 0) {
       throw new Error('Unsafe or invalid filter-useless regular expression.');
     }
     const re = compileSafeRuntimeRegex(e, 'i');
     if (re.test('')) throw new Error('A filter-useless expression matches the empty string.');
-    patterns.push(e);
+    regexes.push(re);
   }
-  // Compile separately instead of joining with `|`: overlapping fixed words
-  // such as "剩余"/"剩余流量" are linear individually, while a combined
-  // alternation is needlessly ambiguous to a backtracking engine.
-  return patterns.map((pattern) => compileSafeRuntimeRegex(pattern, 'i'));
+  return regexes;
 }
 
 /** Compile a user regex; `test`-safe (no sticky/global state leakage). */
@@ -318,7 +328,7 @@ function runOne(
       const dir = op.order === 'desc' ? -1 : 1;
       const keyed = proxies.map((p, i) => ({ p, i, k: sortKey(p, op.by) }));
       keyed.sort((a, b) => {
-        const cmp = a.k.localeCompare(b.k, 'zh-Hans-CN', { numeric: true });
+        const cmp = ZH_NUMERIC_COLLATOR.compare(a.k, b.k);
         return cmp !== 0 ? cmp * dir : a.i - b.i; // stable
       });
       return { proxies: keyed.map((x) => x.p), dropped: 0, changed: 0 };

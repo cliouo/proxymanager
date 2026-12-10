@@ -10,15 +10,47 @@ import {
   Select,
 } from '@/components/ui';
 import { targetFromSettings } from '@/lib/backend';
+import {
+  getCachedAnchorRules,
+  getOriginSnapshot,
+  saveCachedAnchorRules,
+  saveProfilesSnapshot,
+  saveProfileTargetSnapshot,
+} from '@/lib/cache';
+import {
+  buildCoveringRuleIndex,
+  findCoveringRule,
+  type CoveringRuleIndex,
+} from '@/lib/covering-rules';
 import { send, type BackendProfile, type BackendRule, type SpeedtestForDomain } from '@/lib/messages';
 import {
   clearRecentWrites,
   getRecentWrites,
   pushRecentWrite,
+  pushRecentWrites,
   updateRecentWrite,
   type RecentWrite,
 } from '@/lib/recent-writes';
-import { getSettings, saveSettings, type Settings } from '@/lib/settings';
+import { getSettings, saveSettings, settingsEqual, type Settings } from '@/lib/settings';
+
+interface AnchorRulesState {
+  status: 'loading' | 'ready' | 'error';
+  rules: BackendRule[];
+  index: CoveringRuleIndex;
+  error?: string;
+  stale?: boolean;
+}
+
+const EMPTY_COVERING_INDEX: CoveringRuleIndex = buildCoveringRuleIndex([]);
+
+function originOf(url: string): string | null {
+  if (!url) return null;
+  try {
+    return new URL(url).origin;
+  } catch {
+    return null;
+  }
+}
 
 interface ActiveTab {
   id: number;
@@ -45,6 +77,11 @@ export default function PopupApp() {
   const [extraResults, setExtraResults] = useState<ExtraResult[]>([]);
   const [testing, setTesting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [syncWarning, setSyncWarning] = useState<string | null>(null);
+  const [anchorRules, setAnchorRules] = useState<Map<string, AnchorRulesState>>(new Map());
+  const inFlightAnchorsRef = useRef<Set<string>>(new Set());
+  const anchorRulesRef = useRef<Map<string, AnchorRulesState>>(anchorRules);
+  anchorRulesRef.current = anchorRules;
 
   const [pastedUrl, setPastedUrl] = useState('');
   const [pasteTesting, setPasteTesting] = useState(false);
@@ -82,58 +119,319 @@ export default function PopupApp() {
   const [loadingHost, setLoadingHost] = useState<string | null>(null);
   const [urlListError, setUrlListError] = useState<string | null>(null);
 
-  // Active tab + initial domain list.
+  // Active tab + initial domain list + offline-first SWR bootstrap from chrome.storage.local.
   useEffect(() => {
     (async () => {
-      const s = await getSettings();
+      const [s, writes, tabs] = await Promise.all([
+        getSettings(),
+        getRecentWrites().catch(() => [] as RecentWrite[]),
+        browser.tabs.query({ active: true, currentWindow: true }),
+      ]);
       setSettings(s);
-      if (s.backendUrl && s.adminKey) {
+      setRecentWrites(writes);
+
+      const t = tabs[0];
+      if (t?.id && t.url) {
+        let hostname = '';
         try {
-          const available = await send<BackendProfile[]>({ type: 'getProfiles' });
-          setProfiles(available);
-          const profile = s.profileId ? available.find((p) => p.id === s.profileId) : available.find((p) => p.name === 'default');
-          if (profile) await bindProfile(s, profile);
-          else setError('请选择目标 Profile；当前选择不存在时不会自动回退。');
-        } catch (err) { setError(String(err)); }
+          hostname = new URL(t.url).hostname;
+        } catch {
+          /* ignore */
+        }
+        setTab({ id: t.id, url: t.url, hostname });
+        const list = (await send({ type: 'listDomains', tabId: t.id })) as string[];
+        setDomains(list);
+        if (hostname && list.includes(hostname)) {
+          setSelected(new Set([hostname]));
+        }
       }
 
-      getRecentWrites().then(setRecentWrites).catch(() => undefined);
+      if (s.backendUrl && s.adminKey) {
+        const origin = originOf(s.backendUrl);
+        let seededOffline = false;
+        if (origin) {
+          const snapshot = await getOriginSnapshot(origin);
+          if (snapshot) {
+            if (snapshot.profiles.length > 0) setProfiles(snapshot.profiles);
+            const cachedProfile = s.profileId ? snapshot.byProfile[s.profileId] : undefined;
+            if (cachedProfile) {
+              setTargetPolicies(cachedProfile.policies);
+              setTargetAnchors(cachedProfile.anchors);
+              setTargetReady(true);
+              seededOffline = true;
+            }
+          }
+          // Even before a snapshot exists, allow immediate local Clash speedtests
+          // if the user already has saved profile, candidateGroups & defaultAnchor.
+          if (!seededOffline && s.profileId && s.candidateGroups.length > 0 && s.defaultAnchor) {
+            setTargetPolicies(s.candidateGroups);
+            setTargetAnchors([s.defaultAnchor]);
+            setTargetReady(true);
+            seededOffline = true;
+          }
+        }
 
-      const [t] = await browser.tabs.query({ active: true, currentWindow: true });
-      if (!t?.id || !t.url) return;
-      let hostname = '';
-      try {
-        hostname = new URL(t.url).hostname;
-      } catch {
-        /* ignore */
-      }
-      setTab({ id: t.id, url: t.url, hostname });
-
-      const list = (await send({ type: 'listDomains', tabId: t.id })) as string[];
-      setDomains(list);
-      if (hostname && list.includes(hostname)) {
-        setSelected(new Set([hostname]));
+        // Background SWR revalidation — never blocks initial render or local Clash speedtests.
+        void (async () => {
+          try {
+            const available = await send<BackendProfile[]>({ type: 'getProfiles' });
+            setProfiles(available);
+            if (origin) void saveProfilesSnapshot(origin, available);
+            const profile = s.profileId
+              ? available.find((p) => p.id === s.profileId)
+              : available.find((p) => p.name === 'default');
+            if (profile) {
+              await bindProfile(s, profile, { background: seededOffline });
+            } else {
+              setTargetReady(false);
+              setError('请选择目标 Profile；当前选择不存在时不会自动回退。');
+            }
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (seededOffline) {
+              setSyncWarning(`离线/缓存模式：后端同步失败（${msg}），仍可进行本地测速。`);
+            } else {
+              setError(msg);
+            }
+          }
+        })();
       }
     })().catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, []);
 
-  async function bindProfile(current: Settings, profile: BackendProfile) {
+  async function bindProfile(
+    current: Settings,
+    profile: BackendProfile,
+    options?: { background?: boolean },
+  ) {
     const seq = ++profileSequence.current;
-    setTargetReady(false); setTargetPolicies([]); setTargetAnchors([]);
-    setResults(null); setExtraResults([]); setSubmissions(new Map()); setBatchStatus({ kind: 'idle' });
+    const isBackground = options?.background === true;
     const changed = current.profileId !== profile.id;
-    const next = { ...current, profileId: profile.id, profileName: profile.name, candidateGroups: changed ? [] : current.candidateGroups, defaultAnchor: changed ? '' : current.defaultAnchor };
-    setSettings(next);
-    try {
+    const next: Settings = {
+      ...current,
+      profileId: profile.id,
+      profileName: profile.name,
+      candidateGroups: changed ? [] : current.candidateGroups,
+      defaultAnchor: changed ? '' : current.defaultAnchor,
+    };
+
+    if (!isBackground || changed) {
+      setTargetReady(false);
+      setTargetPolicies([]);
+      setTargetAnchors([]);
+      setResults(null);
+      setExtraResults([]);
+      setSubmissions(new Map());
+      setBatchStatus({ kind: 'idle' });
+      setAnchorRules(new Map());
+      inFlightAnchorsRef.current.clear();
+    }
+
+    const origin = originOf(next.backendUrl);
+    if (changed && origin) {
+      const snapshot = await getOriginSnapshot(origin);
+      const cachedProfile = snapshot?.byProfile[profile.id];
+      if (cachedProfile && seq === profileSequence.current) {
+        setTargetPolicies(cachedProfile.policies);
+        setTargetAnchors(cachedProfile.anchors);
+      }
+    }
+
+    if (!settingsEqual(current, next)) {
+      setSettings(next);
       await saveSettings(next);
+    }
+
+    try {
       const target = targetFromSettings(next);
-      const [policies, anchors] = await Promise.all([send<string[]>({ type: 'getPolicies', target }), send<string[]>({ type: 'getAnchors', target })]);
+      const [policies, anchors] = await Promise.all([
+        send<string[]>({ type: 'getPolicies', target }),
+        send<string[]>({ type: 'getAnchors', target }),
+      ]);
       if (seq !== profileSequence.current) return;
-      const verified = { ...next, candidateGroups: next.candidateGroups.filter((p) => policies.includes(p)), defaultAnchor: anchors.includes(next.defaultAnchor) ? next.defaultAnchor : '' };
-      setSettings(verified); await saveSettings(verified);
-      setTargetPolicies(policies); setTargetAnchors(anchors); setTargetReady(true); setError(null);
-    } catch (err) { if (seq === profileSequence.current) setError(String(err)); }
+      if (origin) {
+        void saveProfileTargetSnapshot(origin, profile.id, policies, anchors);
+      }
+      const verified: Settings = {
+        ...next,
+        candidateGroups: next.candidateGroups.filter((p) => policies.includes(p)),
+        defaultAnchor: anchors.includes(next.defaultAnchor) ? next.defaultAnchor : '',
+      };
+      if (!settingsEqual(next, verified)) {
+        setSettings(verified);
+        await saveSettings(verified);
+      }
+      setTargetPolicies(policies);
+      setTargetAnchors(anchors);
+      setTargetReady(true);
+      setError(null);
+      setSyncWarning(null);
+    } catch (err) {
+      if (seq !== profileSequence.current) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (isBackground && !changed) {
+        setSyncWarning(`离线/缓存模式：后端同步失败（${msg}），仍可进行本地测速。`);
+      } else {
+        setError(msg);
+      }
+    }
   }
+
+  /**
+   * Hoisted per-(profileId, anchor) rule loader shared by every ResultCard.
+   * Deduplicates concurrent card mounts into a single backend call and seeds
+   * from local SWR cache when available.
+   */
+  const ensureAnchorRules = useCallback(
+    (anchorName: string) => {
+      const trimmed = anchorName.trim();
+      if (!trimmed || !settings?.backendUrl || !settings.adminKey || !settings.profileId) {
+        return;
+      }
+      const profileId = settings.profileId;
+      const key = `${profileId}:${trimmed}`;
+      const existing = anchorRulesRef.current.get(key);
+      if (existing && (existing.status === 'ready' || existing.status === 'loading')) {
+        return;
+      }
+      if (inFlightAnchorsRef.current.has(key)) return;
+      inFlightAnchorsRef.current.add(key);
+
+      const origin = originOf(settings.backendUrl);
+      let target;
+      try {
+        target = targetFromSettings(settings);
+      } catch {
+        inFlightAnchorsRef.current.delete(key);
+        return;
+      }
+
+      setAnchorRules((prev) => {
+        const next = new Map(prev);
+        const cur = next.get(key);
+        next.set(
+          key,
+          cur ?? { status: 'loading', rules: [], index: EMPTY_COVERING_INDEX },
+        );
+        return next;
+      });
+
+      void (async () => {
+        let cachedRules: BackendRule[] | null = null;
+        if (origin) {
+          cachedRules = await getCachedAnchorRules(origin, profileId, trimmed);
+          if (cachedRules) {
+            const cachedIndex = buildCoveringRuleIndex(cachedRules);
+            setAnchorRules((prev) => {
+              const cur = prev.get(key);
+              if (cur?.status === 'ready' && !cur.stale) return prev;
+              const next = new Map(prev);
+              next.set(key, {
+                status: 'loading',
+                rules: cachedRules!,
+                index: cachedIndex,
+                stale: true,
+              });
+              return next;
+            });
+          }
+        }
+        try {
+          const rules = await send<BackendRule[]>({
+            type: 'listRulesByAnchor',
+            anchor: trimmed,
+            target,
+          });
+          if (origin) void saveCachedAnchorRules(origin, profileId, trimmed, rules);
+          setAnchorRules((prev) => {
+            const next = new Map(prev);
+            next.set(key, {
+              status: 'ready',
+              rules,
+              index: buildCoveringRuleIndex(rules),
+            });
+            return next;
+          });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          setAnchorRules((prev) => {
+            const next = new Map(prev);
+            if (cachedRules) {
+              next.set(key, {
+                status: 'error',
+                rules: cachedRules,
+                index: buildCoveringRuleIndex(cachedRules),
+                stale: true,
+                error: message,
+              });
+            } else {
+              next.set(key, {
+                status: 'error',
+                rules: [],
+                index: EMPTY_COVERING_INDEX,
+                error: message,
+              });
+            }
+            return next;
+          });
+        } finally {
+          inFlightAnchorsRef.current.delete(key);
+        }
+      })();
+    },
+    [settings?.backendUrl, settings?.adminKey, settings?.profileId, settings?.profileName],
+  );
+
+  const appendRulesToLocalCache = useCallback(
+    (profileId: string, added: BackendRule[]) => {
+      if (added.length === 0) return;
+      const origin = settings?.backendUrl ? originOf(settings.backendUrl) : null;
+      const byAnchor = new Map<string, BackendRule[]>();
+      for (const rule of added) {
+        const list = byAnchor.get(rule.anchor) ?? [];
+        list.push(rule);
+        byAnchor.set(rule.anchor, list);
+      }
+      setAnchorRules((prev) => {
+        const next = new Map(prev);
+        for (const [anchorName, newRules] of byAnchor) {
+          const key = `${profileId}:${anchorName}`;
+          const cur = next.get(key);
+          if (!cur) continue;
+          const merged = [...cur.rules, ...newRules];
+          next.set(key, {
+            ...cur,
+            rules: merged,
+            index: buildCoveringRuleIndex(merged),
+          });
+          if (origin) void saveCachedAnchorRules(origin, profileId, anchorName, merged);
+        }
+        return next;
+      });
+    },
+    [settings?.backendUrl],
+  );
+
+  const removeRuleFromLocalCache = useCallback(
+    (profileId: string, anchorName: string, ruleId: string) => {
+      const origin = settings?.backendUrl ? originOf(settings.backendUrl) : null;
+      const key = `${profileId}:${anchorName}`;
+      setAnchorRules((prev) => {
+        const cur = prev.get(key);
+        if (!cur) return prev;
+        const filtered = cur.rules.filter((r) => r.id !== ruleId);
+        const next = new Map(prev);
+        next.set(key, {
+          ...cur,
+          rules: filtered,
+          index: buildCoveringRuleIndex(filtered),
+        });
+        if (origin) void saveCachedAnchorRules(origin, profileId, anchorName, filtered);
+        return next;
+      });
+    },
+    [settings?.backendUrl],
+  );
 
   const configured = useMemo(
     () =>
@@ -271,18 +569,41 @@ export default function PopupApp() {
     setExtraResults((prev) => prev.filter((r) => r.id !== id));
   }
 
-  const handleWritten = useCallback((entry: RecentWrite) => {
-    setRecentWrites((prev) => [entry, ...prev].slice(0, 20));
-  }, []);
+  const handleWritten = useCallback(
+    (entry: RecentWrite) => {
+      setRecentWrites((prev) => [entry, ...prev].slice(0, 20));
+      if (entry.ruleId && entry.target) {
+        appendRulesToLocalCache(entry.target.profileId, [
+          {
+            id: entry.ruleId,
+            anchor: entry.anchor,
+            type: entry.ruleType,
+            value: entry.value,
+            policy: entry.policy,
+          },
+        ]);
+      }
+    },
+    [appendRulesToLocalCache],
+  );
 
   async function onClearRecent() {
     await clearRecentWrites();
     setRecentWrites([]);
   }
 
-  const handleUndone = useCallback((id: string, patch: Partial<RecentWrite>) => {
-    setRecentWrites((prev) => prev.map((w) => (w.id === id ? { ...w, ...patch } : w)));
-  }, []);
+  const handleUndone = useCallback(
+    (id: string, patch: Partial<RecentWrite>) => {
+      setRecentWrites((prev) => {
+        const target = prev.find((w) => w.id === id);
+        if (target?.ruleId && target.target) {
+          removeRuleFromLocalCache(target.target.profileId, target.anchor, target.ruleId);
+        }
+        return prev.map((w) => (w.id === id ? { ...w, ...patch } : w));
+      });
+    },
+    [removeRuleFromLocalCache],
+  );
 
   const handleSubmissionChange = useCallback(
     (cardId: string, submission: CardSubmission | null) => {
@@ -356,12 +677,24 @@ export default function PopupApp() {
         }
       }
 
-      // Persist all fresh entries first (reloaded flag set from the single
-      // post-batch reload result).
+      // Persist all fresh entries in ONE storage transaction (reloaded flag set
+      // from the single post-batch reload result).
       for (const entry of fresh) {
         entry.reloaded = reloaded;
-        await pushRecentWrite(entry).catch(() => undefined);
       }
+      await pushRecentWrites(fresh).catch(() => undefined);
+      appendRulesToLocalCache(
+        target.profileId,
+        fresh
+          .filter((e): e is RecentWrite & { ruleId: string } => Boolean(e.ruleId))
+          .map((e) => ({
+            id: e.ruleId,
+            anchor: e.anchor,
+            type: e.ruleType,
+            value: e.value,
+            policy: e.policy,
+          })),
+      );
       // Prepend in original order so newest batched entry is on top of the
       // local recent-writes panel.
       setRecentWrites((prev) => [...fresh.slice().reverse(), ...prev].slice(0, 20));
@@ -430,6 +763,11 @@ export default function PopupApp() {
       </header>
 
       {!configured && <Card><CardBody className="text-xs">请确认目标配置、锚点与候选策略。连接设置可在 <button onClick={() => browser.runtime.openOptionsPage()}>Options</button> 中修改。</CardBody></Card>}
+      {syncWarning && (
+        <Card className="border-[var(--color-warn)]/40">
+          <CardBody className="text-xs text-[var(--color-warn)]">{syncWarning}</CardBody>
+        </Card>
+      )}
       {error && (
         <Card className="border-[var(--color-danger)]/40">
           <CardBody className="text-xs text-[var(--color-danger)]">{error}</CardBody>
@@ -729,6 +1067,8 @@ export default function PopupApp() {
               initial={result}
               settings={settings}
               tabId={tab.id}
+              anchorRules={anchorRules}
+              onEnsureAnchorRules={ensureAnchorRules}
               onWritten={handleWritten}
               onSubmissionChange={handleSubmissionChange}
               onRemove={() => removeExtra(id)}
@@ -741,6 +1081,8 @@ export default function PopupApp() {
               initial={r}
               settings={settings}
               tabId={tab.id}
+              anchorRules={anchorRules}
+              onEnsureAnchorRules={ensureAnchorRules}
               onWritten={handleWritten}
               onSubmissionChange={handleSubmissionChange}
             />
@@ -782,6 +1124,8 @@ function ResultCard({
   initial,
   settings,
   tabId,
+  anchorRules,
+  onEnsureAnchorRules,
   onWritten,
   onSubmissionChange,
   onRemove,
@@ -791,6 +1135,10 @@ function ResultCard({
   initial: SpeedtestForDomain;
   settings: Settings;
   tabId: number;
+  /** Hoisted per-(profileId, anchor) rule index map shared across all cards. */
+  anchorRules: Map<string, AnchorRulesState>;
+  /** Triggers deduplicated rule loading for an anchor when not yet loaded. */
+  onEnsureAnchorRules: (anchor: string) => void;
   /** Notified after a successful write so the popup can refresh recent-writes. */
   onWritten?: (entry: RecentWrite) => void;
   /**
@@ -812,9 +1160,6 @@ function ResultCard({
   const [pending, setPending] = useState(false);
   const [done, setDone] = useState<WriteOutcome | null>(null);
 
-  const [existingRules, setExistingRules] = useState<BackendRule[] | null>(null);
-  const anchorFetchSeq = useRef(0);
-
   const [showUrls, setShowUrls] = useState(false);
   const [urls, setUrls] = useState<string[] | null>(null);
   const [selectedUrl, setSelectedUrl] = useState<string | null>(null);
@@ -826,28 +1171,23 @@ function ResultCard({
   const probedLabel = probedLabelOf(result.probedUrl);
 
   const trimmedAnchor = anchor.trim();
+  const anchorCacheKey = settings.profileId && trimmedAnchor ? `${settings.profileId}:${trimmedAnchor}` : '';
+  const anchorState = anchorCacheKey ? anchorRules.get(anchorCacheKey) : undefined;
+
   useEffect(() => {
-    if (!trimmedAnchor) {
-      setExistingRules([]);
-      return;
-    }
-    const seq = ++anchorFetchSeq.current;
-    setExistingRules(null);
+    if (!trimmedAnchor) return;
     const timer = window.setTimeout(() => {
-      send<BackendRule[]>({ type: 'listRulesByAnchor', anchor: trimmedAnchor, target: targetFromSettings(settings) })
-        .then((rules) => {
-          if (seq === anchorFetchSeq.current) setExistingRules(rules);
-        })
-        .catch(() => {
-          if (seq === anchorFetchSeq.current) setExistingRules([]);
-        });
+      onEnsureAnchorRules(trimmedAnchor);
     }, 250);
     return () => window.clearTimeout(timer);
-  }, [trimmedAnchor, settings]);
+  }, [trimmedAnchor, onEnsureAnchorRules]);
 
   const covering = useMemo(
-    () => (existingRules ? findCoveringRule(result.domain, ruleType, existingRules) : null),
-    [existingRules, result.domain, ruleType],
+    () =>
+      anchorState && (anchorState.status === 'ready' || anchorState.stale)
+        ? findCoveringRule(result.domain, ruleType, anchorState.index)
+        : null,
+    [anchorState, result.domain, ruleType],
   );
 
   // Publish the card's would-write submission to the parent so the batch CTA
@@ -1133,6 +1473,16 @@ function ResultCard({
         )}
 
         <div className="space-y-2 pt-2 border-t border-[var(--color-border)]/60">
+          {anchorState?.status === 'error' && (
+            <p
+              className="text-[10px] leading-snug rounded-md border border-[var(--color-warn)]/40 bg-[var(--color-warn)]/10 text-[var(--color-warn)] px-2 py-1"
+              title={anchorState.error}
+            >
+              {anchorState.stale
+                ? '规则覆盖检查使用本地缓存（后端同步失败）。'
+                : '规则覆盖检查暂不可用（离线或后端错误）。'}
+            </p>
+          )}
           {covering && (
             <p
               className={`text-[10px] leading-snug rounded-md border px-2 py-1 ${
@@ -1223,27 +1573,6 @@ function buildBatchNote(s: CardSubmissionForBatch): string {
 type WriteOutcome =
   | { kind: 'ok'; reloaded: boolean; reloadError: string | null }
   | { kind: 'err'; message: string };
-
-/**
- * Find an existing rule (under the same anchor) that already routes the given
- * target. DOMAIN-SUFFIX rules cover their own value plus any sub-domain, so a
- * `DOMAIN-SUFFIX youtube.com` shadows any later `DOMAIN-SUFFIX m.youtube.com`
- * or `DOMAIN youtube.com` write under the same anchor.
- */
-function findCoveringRule(
-  value: string,
-  type: 'DOMAIN' | 'DOMAIN-SUFFIX',
-  existing: BackendRule[],
-): BackendRule | null {
-  for (const r of existing) {
-    if (r.type === type && r.value === value) return r;
-    if (r.type === 'DOMAIN-SUFFIX') {
-      if (r.value === value) return r;
-      if (value.endsWith(`.${r.value}`)) return r;
-    }
-  }
-  return null;
-}
 
 function RecentWritesCard({
   entries,

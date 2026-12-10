@@ -3,18 +3,17 @@
 import { keys, queries, type QueryDescriptor } from '@/ui/data/hooks';
 import { getQueryData, prefetchQuery } from '@/ui/data/query';
 import type { Profile } from '@/ui/data/types';
-import { fetchBook, bookKey as groupBookKey } from '@/ui/features/groups/data';
 import { fetchLedgerHead, LEDGER_KEY } from '@/ui/features/history/ledger';
-import { fetchRuleBook, ruleBookKey } from '@/ui/features/rules/use-rule-book';
 
 /**
  * Intent prefetch: when a link is hovered, focused or pressed, start the
- * requests its page will make. On a backend where every call costs a few
- * hundred ms, the ~150–300 ms between hover and click is often enough for the
- * page to open with fresh data instead of a skeleton.
+ * lightweight requests its page will make. Heavy paginated rulebooks are
+ * intentionally skipped on casual hover to avoid amplification storms.
  */
 
 type Plan = Array<QueryDescriptor<unknown>>;
+
+const PREFETCH_STALE_MS = 30_000;
 
 function profileSection(section: string, profile: Profile): Plan {
   const id = profile.id;
@@ -22,14 +21,9 @@ function profileSection(section: string, profile: Profile): Plan {
     case '':
       return [queries.dashboard(id), queries.groups(id), queries.devices(id)];
     case 'groups':
-      return [
-        { key: groupBookKey(id), fetcher: () => fetchBook(id) },
-        queries.templates(),
-        queries.ruleSummary(id),
-      ];
+      return [queries.groups(id), queries.templates(), queries.ruleSummary(id)];
     case 'rules':
       return [
-        { key: ruleBookKey(id), fetcher: () => fetchRuleBook(id), staleTime: 3000 },
         queries.anchors(id),
         queries.policies(id),
         queries.groups(id),
@@ -79,7 +73,20 @@ function planFor(href: string, active: Profile | null): Plan {
 }
 
 export function prefetchHref(href: string, active: Profile | null = null): void {
-  for (const q of planFor(href, active)) prefetchQuery(q.key, q.fetcher, q.staleTime);
+  for (const q of planFor(href, active)) {
+    prefetchQuery(q.key, q.fetcher, Math.max(q.staleTime ?? PREFETCH_STALE_MS, PREFETCH_STALE_MS));
+  }
+}
+
+/** Module-scoped timer map so inline `intentProps()` calls across re-renders never orphan hover timers. */
+const hoverTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearHoverTimer(token: string): void {
+  const existing = hoverTimers.get(token);
+  if (existing) {
+    clearTimeout(existing);
+    hoverTimers.delete(token);
+  }
 }
 
 /**
@@ -87,20 +94,24 @@ export function prefetchHref(href: string, active: Profile | null = null): void 
  * pointer across a menu doesn't fire every item), at once on focus or press.
  */
 export function intentProps(href: string, active: Profile | null = null) {
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  const token = `${href}|${active?.id ?? ''}`;
   const now = () => {
-    if (timer) clearTimeout(timer);
-    timer = null;
+    clearHoverTimer(token);
     prefetchHref(href, active);
   };
   return {
     onPointerEnter: () => {
-      if (!timer) timer = setTimeout(now, 180);
+      if (!hoverTimers.has(token)) {
+        hoverTimers.set(
+          token,
+          setTimeout(() => {
+            hoverTimers.delete(token);
+            prefetchHref(href, active);
+          }, 180),
+        );
+      }
     },
-    onPointerLeave: () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-    },
+    onPointerLeave: () => clearHoverTimer(token),
     onFocus: now,
     onPointerDown: now,
   };

@@ -148,6 +148,12 @@ ProxyManager 不再单独维护一套与前端割裂的服务端 AI 工具或外
 > [!IMPORTANT]
 > **`NODE_HANDLE_SECRET` 必须在上线前配置好强随机值。** 缺失或弱密钥时，智能命名工作台与分析接口会主动拒绝服务；轮换该密钥会使在途会话的临时句柄失效，建议在维护窗口内操作。
 
+> [!TIP]
+> **Vercel 部署性能与延迟建议（强烈推荐）**：
+> - **与 Upstash Redis 同区域部署（最关键）**：在 Vercel 项目 **Settings → Functions → Function Region** 中将函数区域与 Upstash Redis 设为**同一地理区域**。亚太地区推荐 **Vercel `hnd1` + Upstash `ap-northeast-1`（东京）** 或 **Vercel `sin1` + Upstash `ap-southeast-1`（新加坡）**。切忌跨洋分离（例如 Vercel `hkg1`/`hnd1` 搭配美东 `us-east-1` Upstash），单次请求内多次 Redis 往返会叠加 150–250ms×N 的跨洋延迟。
+> - **Hobby vs Pro 区域策略**：Vercel **Hobby** 方案支持选择单个函数区域，**Pro** 方案支持多达 5 个区域；请确保函数区域全部与 Upstash 主/只读副本所在区域就近匹配。
+> - **保持开启 Fluid Compute**：在 Vercel 项目 **Settings → Functions** 中保持 **Fluid Compute** 开启，可获得默认 **300s** 函数超时上限（避免长上游订阅拉取/预检触发 504），并提升温实例并发复用与内存缓存命中率。
+
 <details>
 <summary>💻 本地开发与常用命令</summary>
 

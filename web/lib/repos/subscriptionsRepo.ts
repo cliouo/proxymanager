@@ -226,7 +226,6 @@ if redis.call('HLEN', KEYS[4]) ~= expectedGlobalSize then
   return {0, 'ordinal-size-mismatch'}
 end
 
-local all = redis.call('HGETALL', KEYS[4])
 local cursor = 16
 local sources = {}
 local sourceLookup = {}
@@ -286,33 +285,36 @@ while sourceIndex <= sourceCount do
   sourceIndex = sourceIndex + 1
 end
 
-local pairIndex = 1
-while pairIndex <= #all do
-  local field = all[pairIndex]
-  local colon = string.find(field, ':', 1, true)
-  if colon then
-    local storedSource = string.sub(field, 1, colon - 1)
-    local storedSourceIndex = sourceLookup[storedSource]
-    if storedSourceIndex then
-      sourceSizes[storedSourceIndex] = sourceSizes[storedSourceIndex] + 1
-      local stored = all[pairIndex + 1]
-      if not isCanonicalUnsigned(stored) then
-        return {2, 'ordinal-existing-malformed'}
-      end
-      local storedNumber = tonumber(stored)
-      if not storedNumber or storedNumber < 1 or storedNumber > ${MAX_ORDINAL} then
-        return {2, 'ordinal-existing-malformed'}
-      end
-      if seenExistingBySource[storedSourceIndex][stored] then
-        return {2, 'ordinal-existing-duplicate'}
-      end
-      seenExistingBySource[storedSourceIndex][stored] = true
-      if storedNumber > maxExistingBySource[storedSourceIndex] then
-        maxExistingBySource[storedSourceIndex] = storedNumber
+if sourceCount > 0 then
+  local all = redis.call('HGETALL', KEYS[4])
+  local pairIndex = 1
+  while pairIndex <= #all do
+    local field = all[pairIndex]
+    local colon = string.find(field, ':', 1, true)
+    if colon then
+      local storedSource = string.sub(field, 1, colon - 1)
+      local storedSourceIndex = sourceLookup[storedSource]
+      if storedSourceIndex then
+        sourceSizes[storedSourceIndex] = sourceSizes[storedSourceIndex] + 1
+        local stored = all[pairIndex + 1]
+        if not isCanonicalUnsigned(stored) then
+          return {2, 'ordinal-existing-malformed'}
+        end
+        local storedNumber = tonumber(stored)
+        if not storedNumber or storedNumber < 1 or storedNumber > ${MAX_ORDINAL} then
+          return {2, 'ordinal-existing-malformed'}
+        end
+        if seenExistingBySource[storedSourceIndex][stored] then
+          return {2, 'ordinal-existing-duplicate'}
+        end
+        seenExistingBySource[storedSourceIndex][stored] = true
+        if storedNumber > maxExistingBySource[storedSourceIndex] then
+          maxExistingBySource[storedSourceIndex] = storedNumber
+        end
       end
     end
+    pairIndex = pairIndex + 2
   end
-  pairIndex = pairIndex + 2
 end
 
 sourceIndex = 1
@@ -459,9 +461,68 @@ async function listSubscriptionMetadata(): Promise<Subscription[]> {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+export interface SubscriptionFilter {
+  ids?: ReadonlySet<string>;
+  tags?: ReadonlySet<string>;
+}
+
+function rawMatchesFilter(fieldId: string, raw: unknown, filter: SubscriptionFilter): boolean {
+  if (filter.ids?.has(fieldId)) return true;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false;
+  const record = raw as { id?: unknown; tags?: unknown };
+  if (typeof record.id === 'string' && filter.ids?.has(record.id)) return true;
+  if (filter.tags && filter.tags.size > 0 && Array.isArray(record.tags)) {
+    for (const tag of record.tags) {
+      if (typeof tag === 'string' && filter.tags.has(tag)) return true;
+    }
+  }
+  return false;
+}
+
+async function listFilteredSubscriptionMetadata(
+  filter: SubscriptionFilter,
+): Promise<Subscription[]> {
+  const hasIds = Boolean(filter.ids && filter.ids.size > 0);
+  const hasTags = Boolean(filter.tags && filter.tags.size > 0);
+  if (!hasIds && !hasTags) return [];
+
+  const redis = getRedis();
+  if (!hasTags && filter.ids) {
+    const ids = [...filter.ids];
+    let rows: unknown[];
+    if (ids.length === 1) {
+      rows = [await redis.hget<unknown>(REDIS_KEYS.subscriptions, ids[0])];
+    } else if (typeof redis.hmget === 'function') {
+      const found = await redis.hmget<Record<string, unknown>>(REDIS_KEYS.subscriptions, ...ids);
+      rows = found ? ids.map((id) => found[id]) : [];
+    } else {
+      rows = await Promise.all(ids.map((id) => redis.hget<unknown>(REDIS_KEYS.subscriptions, id)));
+    }
+    const out: Subscription[] = [];
+    for (const raw of rows) {
+      if (raw === null || raw === undefined) continue;
+      const sub = normalise(raw);
+      if (sub) out.push(sub);
+    }
+    return out.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  const all = await redis.hgetall<Record<string, unknown>>(REDIS_KEYS.subscriptions);
+  if (!all) return [];
+  const out: Subscription[] = [];
+  for (const [fieldId, raw] of Object.entries(all)) {
+    if (!rawMatchesFilter(fieldId, raw, filter)) continue;
+    const sub = normalise(raw);
+    if (sub) out.push(sub);
+  }
+  return out.sort((a, b) => a.name.localeCompare(b.name));
+}
+
 /** Full render inputs; only local records whose bodies have been split need hydration. */
-export async function listSubscriptions(): Promise<Subscription[]> {
-  const subscriptions = await listSubscriptionMetadata();
+export async function listSubscriptions(filter?: SubscriptionFilter): Promise<Subscription[]> {
+  const subscriptions = filter
+    ? await listFilteredSubscriptionMetadata(filter)
+    : await listSubscriptionMetadata();
   const split = subscriptions.filter((sub) => sub.kind === 'local' && sub.content === undefined);
   if (split.length) {
     const bodies = await getRedis().mget<(string | null)[]>(

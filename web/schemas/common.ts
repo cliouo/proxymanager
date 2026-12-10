@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 
 export const RuleTypeSchema = z.enum([
   'DOMAIN',

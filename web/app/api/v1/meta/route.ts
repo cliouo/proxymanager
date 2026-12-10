@@ -23,17 +23,20 @@ export const GET = withProblemDetails(async (request: Request) => {
   const profileName = profile?.name ?? resolveScopeProfileName(request);
   const base = profile ? await getBaseMeta(profile.id) : null;
 
-  return Response.json({
-    data: {
-      capabilities: { profileIdScope: true },
-      // Follow the active (switcher-selected) profile, not a hardcoded default,
-      // so 总览的订阅地址随切换器一起切换。
-      subscriptionUrl: `${origin}/api/sub/${token}/${encodeURIComponent(profileName)}`,
-      // 分发链接前缀:`{subBase}/source/{订阅名}`、`{subBase}/collection/{聚合名}`。
-      subBase: `${origin}/api/sub/${token}`,
-      ruleProvidersBase: `${origin}/api/rule-providers/${token}`,
-      buildId: base?.etag ?? null,
-      hasBase: base !== null,
+  return Response.json(
+    {
+      data: {
+        capabilities: { profileIdScope: true },
+        // Follow the active (switcher-selected) profile, not a hardcoded default,
+        // so 总览的订阅地址随切换器一起切换。
+        subscriptionUrl: `${origin}/api/sub/${token}/${encodeURIComponent(profileName)}`,
+        // 分发链接前缀:`{subBase}/source/{订阅名}`、`{subBase}/collection/{聚合名}`。
+        subBase: `${origin}/api/sub/${token}`,
+        ruleProvidersBase: `${origin}/api/rule-providers/${token}`,
+        buildId: base?.etag ?? null,
+        hasBase: base !== null,
+      },
     },
-  });
+    { headers: { 'Cache-Control': 'no-store' } },
+  );
 });

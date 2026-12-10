@@ -25,7 +25,10 @@ export const GET = withProblemDetails(async () => {
       return { ...op, sourceAliases: projectAliasKeysToHandles(aliases, [sub.name]) };
     }),
   }));
-  return Response.json({ data, meta: { total: data.length } });
+  return Response.json(
+    { data, meta: { total: data.length } },
+    { headers: { 'Cache-Control': 'no-store' } },
+  );
 });
 
 export const POST = withProblemDetails(async (request: Request) => {

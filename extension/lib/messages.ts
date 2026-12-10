@@ -1,4 +1,5 @@
 import { browser } from "wxt/browser";
+import type { Settings } from "./settings";
 
 /**
  * RPC contract between popup/options ↔ background service worker.
@@ -11,12 +12,12 @@ import { browser } from "wxt/browser";
 export interface BackendTarget { origin: string; profileId: string; profileName: string }
 export interface BackendProfile { id: string; name: string }
 export type Request =
-  | { type: "getProfiles" }
+  | { type: "getProfiles"; settings?: Settings }
   | { type: "listDomains"; tabId: number }
   | { type: "listUrlsForDomain"; tabId: number; domain: string }
   | { type: "clearDomains"; tabId: number }
-  | { type: "getPolicies"; target: BackendTarget }
-  | { type: "getAnchors"; target: BackendTarget }
+  | { type: "getPolicies"; target: BackendTarget; settings?: Settings }
+  | { type: "getAnchors"; target: BackendTarget; settings?: Settings }
   | {
       type: "speedtestBatch";
       /**
@@ -38,8 +39,8 @@ export type Request =
       note?: string;
     }
   | { type: "reloadClash" }
-  | { type: "pingBackend" }
-  | { type: "pingClash" }
+  | { type: "pingBackend"; settings?: Settings }
+  | { type: "pingClash"; settings?: Settings }
   | { type: "subscriptionBridgeStatus"; pageOrigin: string }
   | {
       type: "issueSubscriptionRefreshActivation";

@@ -1,7 +1,6 @@
 import { NextResponse, type NextRequest } from 'next/server';
 import { safeEqual } from '@/lib/auth';
 import { problemResponse } from '@/lib/http/problem';
-import { clientIp, registerAuthFailure } from '@/lib/rateLimit';
 
 const PUBLIC_API_PATHS: Record<string, true> = {
   '/api/v1/health': true,
@@ -13,7 +12,7 @@ const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
   'Access-Control-Allow-Headers':
-    'Authorization, Content-Type, If-Match, X-Fetch-Identity-Revision, X-Source',
+    'Authorization, Content-Type, Idempotency-Key, If-Match, If-None-Match, X-Fetch-Identity-Revision, X-Source',
   'Access-Control-Expose-Headers': 'ETag, X-Build-Id, Location',
   'Access-Control-Max-Age': '86400',
 };
@@ -97,6 +96,7 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
   const authHeader = request.headers.get('authorization') ?? '';
   const match = /^Bearer\s+(.+)$/i.exec(authHeader);
   if (!match || !safeEqual(match[1], adminKey)) {
+    const { clientIp, registerAuthFailure } = await import('@/lib/rateLimit');
     const blocked = await registerAuthFailure('admin', clientIp(request));
     if (blocked) return tooManyRequests(request);
     return unauthorized('Valid `Authorization: Bearer <ADMIN_KEY>` header is required.', request);

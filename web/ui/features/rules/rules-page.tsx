@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { Button as UiButton } from '@ui-sdk/react/button';
 import { AnimatePresence, motion } from 'motion/react';
@@ -158,7 +158,8 @@ export function RulesPage() {
   const terminus = useMemo(() => rules.find((r) => isActiveMatch(r)) ?? null, [rules]);
 
   /* filters */
-  const q = urlQuery.trim().toLowerCase();
+  const deferredUrlQuery = useDeferredValue(urlQuery);
+  const q = deferredUrlQuery.trim().toLowerCase();
   const hasFilters = !!(policyFilter || typeFilter || statusFilter || q);
   const passes = useCallback(
     (rule: Rule) => {
@@ -200,8 +201,24 @@ export function RulesPage() {
       return a[0].localeCompare(b[0]);
     });
   }, [rules, groups.data]);
-  const disabledCount = rules.filter((r) => r.enabled === false).length;
+  const disabledCount = useMemo(() => rules.reduce((n, r) => n + (r.enabled === false ? 1 : 0), 0), [rules]);
   const typesPresent = useMemo(() => [...new Set(rules.map((r) => r.type))], [rules]);
+  const orderedCounts = useMemo(
+    () => new Map(ordered.map((s) => [s.anchor, s.rules.length])),
+    [ordered],
+  );
+  const sectionRuleIds = useMemo(
+    () => new Map(sections.map((s) => [s.anchor, s.rules.map((r) => r.id)])),
+    [sections],
+  );
+  const dataViewItems = useMemo(
+    () =>
+      flatVisible.map((rule) => ({
+        value: rule.id,
+        label: `${rule.anchor} · ${ruleText(rule)}${rule.enabled === false ? ' [已停用]' : ''}${rule.note ? ` · ${rule.note}` : ''}`,
+      })),
+    [flatVisible],
+  );
 
   /* selection */
   const selecting = selected.size > 0;
@@ -373,8 +390,22 @@ export function RulesPage() {
     }
   };
 
+  const revealTimersRef = useRef<{ seek: number | null; flash: number | null }>({ seek: null, flash: null });
+  const clearRevealTimers = useCallback(() => {
+    if (revealTimersRef.current.seek !== null) {
+      window.clearTimeout(revealTimersRef.current.seek);
+      revealTimersRef.current.seek = null;
+    }
+    if (revealTimersRef.current.flash !== null) {
+      window.clearTimeout(revealTimersRef.current.flash);
+      revealTimersRef.current.flash = null;
+    }
+  }, []);
+  useEffect(() => clearRevealTimers, [clearRevealTimers]);
+
   const reveal = useCallback(
     (ruleId: string) => {
+      clearRevealTimers();
       if (hasFilters) {
         setQuery('');
         setParams({ policy: null, type: null, status: null, q: null });
@@ -383,14 +414,18 @@ export function RulesPage() {
       // The row may not exist yet (right after creating it) — wait for it to render.
       let tries = 0;
       const seek = () => {
+        revealTimersRef.current.seek = null;
         const el = document.getElementById(`rule-${ruleId}`);
         if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        else if (tries++ < 30) window.setTimeout(seek, 100);
+        else if (tries++ < 30) revealTimersRef.current.seek = window.setTimeout(seek, 100);
       };
-      window.setTimeout(seek, 60);
-      window.setTimeout(() => setFlash((current) => (current === ruleId ? null : current)), 3200);
+      revealTimersRef.current.seek = window.setTimeout(seek, 60);
+      revealTimersRef.current.flash = window.setTimeout(() => {
+        revealTimersRef.current.flash = null;
+        setFlash((current) => (current === ruleId ? null : current));
+      }, 3200);
     },
-    [hasFilters, setParams],
+    [clearRevealTimers, hasFilters, setParams],
   );
 
   const copyAll = async () => {
@@ -550,46 +585,40 @@ export function RulesPage() {
           <DataView
             label="规则列表"
             summary={hasFilters ? `显示 ${flatVisible.length} / ${total} 条规则` : `共 ${total} 条规则（${enabledOrdered.length} 条生效）`}
-            items={flatVisible.map((rule) => ({
-              value: rule.id,
-              label: `${rule.anchor} · ${ruleText(rule)}${rule.enabled === false ? ' [已停用]' : ''}${rule.note ? ` · ${rule.note}` : ''}`,
-            }))}
+            items={dataViewItems}
           >
             <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd} accessibility={DND_A11Y}>
             <div className="flex flex-col gap-5">
               {sections.map((section) => (
                 <section key={section.anchor} aria-label={`锚点 ${section.anchor}`}>
-                  <SectionHeader section={section} total={ordered.find((s) => s.anchor === section.anchor)?.rules.length ?? 0} />
+                  <SectionHeader section={section} total={orderedCounts.get(section.anchor) ?? 0} />
                   {section.rules.length === 0 ? (
                     <p className="ml-8 rounded-lg border border-dashed border-line px-3 py-2 text-xs text-ink-3">这个锚点下还没有规则</p>
                   ) : (
-                    <SortableContext items={section.rules.map((r) => r.id)} strategy={verticalListSortingStrategy}>
+                    <SortableContext items={sectionRuleIds.get(section.anchor) ?? []} strategy={verticalListSortingStrategy}>
                       <ol>
-                        {section.rules.map((rule, index) => {
-                          const sectionIndex = section.rules.indexOf(rule);
-                          return (
-                            <RuleRow
-                              key={rule.id}
-                              rule={rule}
-                              position={section.known ? (positions.get(rule.id) ?? null) : null}
-                              color={color(rule.policy)}
-                              first={index === 0}
-                              last={index === section.rules.length - 1}
-                              selected={selected.has(rule.id)}
-                              selecting={selecting}
-                              flash={flash === rule.id}
-                              draggable={draggable && section.known}
-                              canMoveUp={sectionIndex > 0}
-                              canMoveDown={sectionIndex < section.rules.length - 1}
-                              onSelect={toggleSelect}
-                              onOpen={setEditing}
-                              onToggle={onToggle}
-                              onMove={onMove}
-                              onDelete={onDelete}
-                              onDuplicate={onDuplicate}
-                            />
-                          );
-                        })}
+                        {section.rules.map((rule, index) => (
+                          <RuleRow
+                            key={rule.id}
+                            rule={rule}
+                            position={section.known ? (positions.get(rule.id) ?? null) : null}
+                            color={color(rule.policy)}
+                            first={index === 0}
+                            last={index === section.rules.length - 1}
+                            selected={selected.has(rule.id)}
+                            selecting={selecting}
+                            flash={flash === rule.id}
+                            draggable={draggable && section.known}
+                            canMoveUp={index > 0}
+                            canMoveDown={index < section.rules.length - 1}
+                            onSelect={toggleSelect}
+                            onOpen={setEditing}
+                            onToggle={onToggle}
+                            onMove={onMove}
+                            onDelete={onDelete}
+                            onDuplicate={onDuplicate}
+                          />
+                        ))}
                       </ol>
                     </SortableContext>
                   )}

@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   DNR_USER_AGENT_RULE_ID,
   buildUserAgentSessionRule,
+  cleanupOrphanUserAgentRuleOnStartup,
   escapeDnrRegex,
   fetchHopWithRedirectObserver,
   refreshSubscriptionLocally,
@@ -159,7 +160,7 @@ it.each([
 });
 
 describe('Chromium subscription refresh core', () => {
-  it('builds one deterministic exact-URL UA session rule', () => {
+  it('builds one deterministic exact-URL UA session rule using urlFilter (with regex fallback for wildcard chars)', () => {
     expect(DNR_USER_AGENT_RULE_ID).toBe(19120417);
     expect(escapeDnrRegex(SPEC.url)).toBe('https://upstream\\.example/sub\\?x=1\\.2');
     expect(
@@ -172,7 +173,23 @@ describe('Chromium subscription refresh core', () => {
         requestHeaders: [{ header: 'User-Agent', operation: 'set', value: 'Custom UA' }],
       },
       condition: {
-        regexFilter: '^https://upstream\\.example/sub\\?x=1\\.2$',
+        urlFilter: '|https://upstream.example/sub?x=1.2|',
+        resourceTypes: ['xmlhttprequest'],
+        initiatorDomains: ['abcdefghijklmnopabcdefghijklmnop'],
+      },
+    });
+    const wildcardUrl = 'https://upstream.example/sub?glob=a*b';
+    expect(
+      buildUserAgentSessionRule(wildcardUrl, SPEC.userAgent, 'abcdefghijklmnopabcdefghijklmnop'),
+    ).toEqual({
+      id: DNR_USER_AGENT_RULE_ID,
+      priority: 1,
+      action: {
+        type: 'modifyHeaders',
+        requestHeaders: [{ header: 'User-Agent', operation: 'set', value: 'Custom UA' }],
+      },
+      condition: {
+        regexFilter: '^https://upstream\\.example/sub\\?glob=a\\*b$',
         resourceTypes: ['xmlhttprequest'],
         initiatorDomains: ['abcdefghijklmnopabcdefghijklmnop'],
       },
@@ -501,5 +518,32 @@ describe('subscription refresh lifecycle cleanup', () => {
 
     expect(() => startupListener?.()).not.toThrow();
     await vi.waitFor(() => expect(cleanup).toHaveBeenCalledOnce());
+  });
+
+  it('serializes cold-boot orphan DNR rule cleanup before queued refreshes', async () => {
+    const order: string[] = [];
+    let releaseCleanup: (() => void) | undefined;
+    const cleanupDone = new Promise<void>((resolve) => {
+      releaseCleanup = resolve;
+    });
+    const orphanPromise = cleanupOrphanUserAgentRuleOnStartup(async () => {
+      order.push('orphan-cleanup-start');
+      await cleanupDone;
+      order.push('orphan-cleanup-end');
+    });
+    const refreshPromise = refreshSubscriptionLocally(
+      SETTINGS,
+      ID,
+      dependencies({
+        fetchImpl: vi.fn(async () => {
+          order.push('refresh-fetch');
+          return new Response('proxies: []\n', { status: 200 });
+        }),
+      }),
+    );
+    await vi.waitFor(() => expect(order).toEqual(['orphan-cleanup-start']));
+    releaseCleanup?.();
+    await Promise.all([orphanPromise, refreshPromise]);
+    expect(order).toEqual(['orphan-cleanup-start', 'orphan-cleanup-end', 'refresh-fetch']);
   });
 });

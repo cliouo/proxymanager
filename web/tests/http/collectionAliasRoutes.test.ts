@@ -159,7 +159,7 @@ describe('pass-10 blocker 1: collection alias routes use the ENABLED authoritati
   });
 
   it('LIST projects only the enabled member — the disabled member alias and its src- handle never appear', async () => {
-    const res = await listGET();
+    const res = await listGET(new Request('https://pm.test/api/v1/collections'));
     expect(res.status).toBe(200);
     const body = (await res.json()) as {
       data: Array<{ operators: Array<{ sourceAliases?: Record<string, string> }> }>;

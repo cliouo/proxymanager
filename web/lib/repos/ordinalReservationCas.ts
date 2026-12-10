@@ -95,7 +95,6 @@ if redis.call('HLEN', KEYS[4]) ~= expectedGlobalSize then
   return {0, 'ordinal-size-mismatch'}
 end
 
-local all = redis.call('HGETALL', KEYS[4])
 local cursor = 10
 local sources = {}
 local sourceLookup = {}
@@ -143,31 +142,34 @@ while sourceIndex <= sourceCount do
   cursor = cursor + 5
   sourceIndex = sourceIndex + 1
 end
-local pairIndex = 1
-while pairIndex <= #all do
-  local field = all[pairIndex]
-  local colon = string.find(field, ':', 1, true)
-  if colon then
-    local storedSource = string.sub(field, 1, colon - 1)
-    local storedSourceIndex = sourceLookup[storedSource]
-    if storedSourceIndex then
-      sourceSizes[storedSourceIndex] = sourceSizes[storedSourceIndex] + 1
-      local stored = all[pairIndex + 1]
-      if isCanonicalUnsigned(stored) then
-        local storedNumber = tonumber(stored)
-        if storedNumber and storedNumber >= 1 and storedNumber <= ${MAX_ORDINAL} then
-          if seenExistingBySource[storedSourceIndex][stored] then
-            return {2, 'ordinal-existing-duplicate'}
-          end
-          seenExistingBySource[storedSourceIndex][stored] = true
-          if storedNumber > maxExistingBySource[storedSourceIndex] then
-            maxExistingBySource[storedSourceIndex] = storedNumber
+if sourceCount > 0 then
+  local all = redis.call('HGETALL', KEYS[4])
+  local pairIndex = 1
+  while pairIndex <= #all do
+    local field = all[pairIndex]
+    local colon = string.find(field, ':', 1, true)
+    if colon then
+      local storedSource = string.sub(field, 1, colon - 1)
+      local storedSourceIndex = sourceLookup[storedSource]
+      if storedSourceIndex then
+        sourceSizes[storedSourceIndex] = sourceSizes[storedSourceIndex] + 1
+        local stored = all[pairIndex + 1]
+        if isCanonicalUnsigned(stored) then
+          local storedNumber = tonumber(stored)
+          if storedNumber and storedNumber >= 1 and storedNumber <= ${MAX_ORDINAL} then
+            if seenExistingBySource[storedSourceIndex][stored] then
+              return {2, 'ordinal-existing-duplicate'}
+            end
+            seenExistingBySource[storedSourceIndex][stored] = true
+            if storedNumber > maxExistingBySource[storedSourceIndex] then
+              maxExistingBySource[storedSourceIndex] = storedNumber
+            end
           end
         end
       end
     end
+    pairIndex = pairIndex + 2
   end
-  pairIndex = pairIndex + 2
 end
 sourceIndex = 1
 while sourceIndex <= sourceCount do

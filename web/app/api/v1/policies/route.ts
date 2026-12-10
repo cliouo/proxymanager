@@ -1,12 +1,19 @@
 import { mergePolicyUniverse } from '@/lib/engine/parser';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
-import { getBase } from '@/lib/repos/baseRepo';
+import { getBaseMeta } from '@/lib/repos/baseRepo';
+import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import { frontPoolGroupNames } from '@/schemas';
 
 export const dynamic = 'force-dynamic';
+
+function weakEtagMatches(ifNoneMatch: string | null, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const target = etag.replace(/^W\//, '');
+  return ifNoneMatch.split(',').some((part) => part.trim().replace(/^W\//, '') === target);
+}
 
 /**
  * 规则 policy 的合法目标全集：托管策略组(hash，rank 序)在前，其后是
@@ -20,15 +27,34 @@ export const dynamic = 'force-dynamic';
  */
 export const GET = withProblemDetails(async (request: Request) => {
   const { id: profileId } = await resolveScopeProfile(request);
-  const [base, groups] = await Promise.all([getBase(profileId), listProxyGroups(profileId)]);
+  const ifNoneMatch = request.headers.get('if-none-match');
+  if (ifNoneMatch) {
+    const version = await getConfigVersion();
+    const etag = `W/"v${version}-policies-${profileId}"`;
+    if (weakEtagMatches(ifNoneMatch, etag)) {
+      return new Response(null, {
+        status: 304,
+        headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
+      });
+    }
+  }
+  const [base, groups, version] = await Promise.all([
+    getBaseMeta(profileId),
+    listProxyGroups(profileId),
+    getConfigVersion(),
+  ]);
   if (!base) {
     throw ProblemDetailsError.notFound('Base config has not been initialized yet.');
   }
   const pools = frontPoolGroupNames(groups);
-  return Response.json({
-    data: mergePolicyUniverse(
-      groups.filter((g) => !pools.has(g.name)).map((g) => g.name),
-      base.policies,
-    ),
-  });
+  const etag = `W/"v${version}-policies-${profileId}"`;
+  return Response.json(
+    {
+      data: mergePolicyUniverse(
+        groups.filter((g) => !pools.has(g.name)).map((g) => g.name),
+        base.policies,
+      ),
+    },
+    { headers: { ETag: etag, 'Cache-Control': 'private, no-cache' } },
+  );
 });

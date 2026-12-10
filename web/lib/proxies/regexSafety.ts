@@ -225,6 +225,9 @@ function containsNonAsciiClassRange(pattern: string): boolean {
   return false;
 }
 
+const MAX_REGEX_SAFETY_CACHE_ENTRIES = 2_048;
+const regexSafetyCache = new Map<string, boolean>();
+
 /** Return false for malformed, oversized, ambiguous, timed-out, or unsupported patterns. */
 export function isSafeRuntimeRegex(pattern: string, flags = ''): boolean {
   if (
@@ -234,35 +237,49 @@ export function isSafeRuntimeRegex(pattern: string, flags = ''): boolean {
   ) {
     return false;
   }
+  const cacheKey = `${flags}\0${pattern}`;
+  const cached = regexSafetyCache.get(cacheKey);
+  if (cached !== undefined) {
+    // Refresh LRU recency deterministically.
+    regexSafetyCache.delete(cacheKey);
+    regexSafetyCache.set(cacheKey, cached);
+    return cached;
+  }
+
+  let safe = false;
   // redos-detector cannot model UnicodeSets together with IgnoreCase. In
   // particular, a `\q{a|aa}` string class can hide exponential ambiguity, so
   // fail closed on the whole currently-unused combination.
-  if (flags.includes('i') && flags.includes('v')) return false;
   if (
-    flags.includes('i') &&
-    flags.includes('u') &&
-    hasUnsupportedUnicodeIgnoreCasePattern(pattern)
+    !(flags.includes('i') && flags.includes('v')) &&
+    !(flags.includes('i') && flags.includes('u') && hasUnsupportedUnicodeIgnoreCasePattern(pattern))
   ) {
-    return false;
+    try {
+      // Compile first: the detector can downgrade constructs that the current JS
+      // runtime itself does not accept, which must not turn an invalid pattern
+      // into an accepted one.
+      new RegExp(pattern, flags);
+      // The JS engine's unanchored search adds at most one bounded scan across
+      // the (also bounded) input. Analyse one start position so ordinary linear
+      // patterns such as `\s*01$` are not misclassified solely because they are
+      // unanchored; ambiguous quantified bodies remain unsafe after wrapping.
+      const analysisPattern = pattern.startsWith('^') ? pattern : `^(?:${pattern})`;
+      const result = isSafePattern(analysisPattern, {
+        ...DETECTOR_OPTIONS,
+        ...detectorFlags(flags),
+      });
+      safe = result.safe && result.error === null;
+    } catch {
+      safe = false;
+    }
   }
-  try {
-    // Compile first: the detector can downgrade constructs that the current JS
-    // runtime itself does not accept, which must not turn an invalid pattern
-    // into an accepted one.
-    new RegExp(pattern, flags);
-    // The JS engine's unanchored search adds at most one bounded scan across
-    // the (also bounded) input. Analyse one start position so ordinary linear
-    // patterns such as `\s*01$` are not misclassified solely because they are
-    // unanchored; ambiguous quantified bodies remain unsafe after wrapping.
-    const analysisPattern = pattern.startsWith('^') ? pattern : `^(?:${pattern})`;
-    const result = isSafePattern(analysisPattern, {
-      ...DETECTOR_OPTIONS,
-      ...detectorFlags(flags),
-    });
-    return result.safe && result.error === null;
-  } catch {
-    return false;
+
+  if (regexSafetyCache.size >= MAX_REGEX_SAFETY_CACHE_ENTRIES) {
+    const oldest = regexSafetyCache.keys().next().value;
+    if (oldest !== undefined) regexSafetyCache.delete(oldest);
   }
+  regexSafetyCache.set(cacheKey, safe);
+  return safe;
 }
 
 /** Compile a pattern only after the same fail-closed checks used by write schemas. */

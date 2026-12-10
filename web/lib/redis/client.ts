@@ -21,6 +21,10 @@ export function getRedis(): Redis {
       new Redis({
         url: readEnv('KV_REST_API_URL'),
         token: readEnv('KV_REST_API_TOKEN'),
+        // Pin auto-pipelining explicitly (already SDK 1.38 default; batches
+        // concurrent same-tick Promise.all reads into one /pipeline HTTP call
+        // and composes cleanly under instrumentRedis).
+        enableAutoPipelining: true,
       }),
     );
   }

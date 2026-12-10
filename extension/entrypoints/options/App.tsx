@@ -55,8 +55,7 @@ export default function OptionsApp() {
   async function onPingBackend() {
     setBackendStatus({ kind: 'idle' });
     try {
-      await saveSettings(settings);
-      const data = (await send({ type: 'pingBackend' })) as { status?: string };
+      const data = (await send({ type: 'pingBackend', settings })) as { status?: string };
       setBackendStatus({ kind: 'ok', message: `Backend OK${data.status ? ` (${data.status})` : ''}` });
     } catch (err) {
       setBackendStatus({ kind: 'err', message: err instanceof Error ? err.message : String(err) });
@@ -66,8 +65,7 @@ export default function OptionsApp() {
   async function onPingClash() {
     setClashStatus({ kind: 'idle' });
     try {
-      await saveSettings(settings);
-      await send({ type: 'pingClash' });
+      await send({ type: 'pingClash', settings });
       setClashStatus({ kind: 'ok', message: 'Clash controller OK.' });
     } catch (err) {
       setClashStatus({ kind: 'err', message: err instanceof Error ? err.message : String(err) });
@@ -77,8 +75,11 @@ export default function OptionsApp() {
   async function onLoadPolicies() {
     setLoadingPolicies(true);
     try {
-      await saveSettings(settings);
-      const list = (await send({ type: 'getPolicies', target: targetFromSettings(settings) })) as string[];
+      const list = (await send({
+        type: 'getPolicies',
+        target: targetFromSettings(settings),
+        settings,
+      })) as string[];
       setPolicies(list);
     } catch (err) {
       setBackendStatus({ kind: 'err', message: err instanceof Error ? err.message : String(err) });
@@ -89,11 +90,12 @@ export default function OptionsApp() {
 
   async function loadProfiles() {
     try {
-      await saveSettings(settings);
-      const profiles = await send<BackendProfile[]>({ type: 'getProfiles' });
-      setProfiles(profiles);
-      const selected = settings.profileId ? profiles.find((p) => p.id === settings.profileId) : profiles.find((p) => p.name === 'default');
-      if (selected) await selectProfile(selected.id, profiles);
+      const available = await send<BackendProfile[]>({ type: 'getProfiles', settings });
+      setProfiles(available);
+      const selected = settings.profileId
+        ? available.find((p) => p.id === settings.profileId)
+        : available.find((p) => p.name === 'default');
+      if (selected) await selectProfile(selected.id, available);
       else setBackendStatus({ kind: 'err', message: '请选择一个有效 Profile；不会自动回退到其他配置。' });
     } catch (err) { setBackendStatus({ kind: 'err', message: String(err) }); }
   }
@@ -104,9 +106,11 @@ export default function OptionsApp() {
       candidateGroups: id === settings.profileId ? settings.candidateGroups : [], defaultAnchor: '' };
     setSettings(next); setPolicies([]); setAnchors([]);
     try {
-      await saveSettings(next);
       const target = targetFromSettings(next);
-      const [ps, as] = await Promise.all([send<string[]>({ type: 'getPolicies', target }), send<string[]>({ type: 'getAnchors', target })]);
+      const [ps, as] = await Promise.all([
+        send<string[]>({ type: 'getPolicies', target, settings: next }),
+        send<string[]>({ type: 'getAnchors', target, settings: next }),
+      ]);
       setPolicies(ps); setAnchors(as);
       setBackendStatus({ kind: 'ok', message: `目标配置：${profile.name}` });
     } catch (err) { setBackendStatus({ kind: 'err', message: String(err) }); }

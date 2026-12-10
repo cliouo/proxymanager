@@ -1,10 +1,11 @@
 import { createHash } from 'node:crypto';
+import { parseDocument } from 'yaml';
 import {
   ConfigMissingError,
   ConfigPreflightUnavailableError,
   ConfigValidationError,
 } from '@/lib/config/errors';
-import { buildDeviceConfig } from '@/lib/engine/devicePatch';
+import { assertValidDevicePatch, buildDeviceConfig } from '@/lib/engine/devicePatch';
 import { resolveConfig } from '@/lib/engine/resolve';
 import { getBase } from '@/lib/repos/baseRepo';
 import { listCollections } from '@/lib/repos/collectionsRepo';
@@ -428,13 +429,38 @@ export async function preflightProfileConfig(
  * offending device(s), because "your save was rejected" without a device name
  * is unactionable when the conflict lives in a patch the user isn't looking at.
  */
+function hasEnabledDeviceFeatures(features: Device['features']): boolean {
+  return Boolean(features?.tailscale) || (features?.tailscaleInstances?.length ?? 0) > 0;
+}
+
+function isEmptyPlainPatch(patch: unknown): boolean {
+  return (
+    patch !== null &&
+    typeof patch === 'object' &&
+    !Array.isArray(patch) &&
+    Object.keys(patch).length === 0
+  );
+}
+
 function assertDevicePatchesValid(sharedContent: string, devices: readonly Device[]): void {
   if (devices.length === 0) return;
 
   const failures: { name: string; issue: ConfigValidationError }[] = [];
+  let sharedDoc: ReturnType<typeof parseDocument> | undefined;
   for (const device of devices) {
     try {
-      buildDeviceConfig(sharedContent, device.base_patch, device.name, device.features);
+      // Preflight-only skip: `sharedContent` just passed `parseBaseDocument` +
+      // `validateFinalRenderedConfig` inside `resolveConfig`. A device with an
+      // empty patch and no enabled features produces an identical validated
+      // document (serving path still runs `buildDeviceConfig` untouched).
+      if (isEmptyPlainPatch(device.base_patch) && !hasEnabledDeviceFeatures(device.features)) {
+        assertValidDevicePatch(device.base_patch, device.name);
+        continue;
+      }
+      sharedDoc ??= parseDocument(sharedContent);
+      buildDeviceConfig(sharedContent, device.base_patch, device.name, device.features, {
+        sharedDoc,
+      });
     } catch (error) {
       if (error instanceof ConfigValidationError) {
         failures.push({ name: device.name, issue: error });

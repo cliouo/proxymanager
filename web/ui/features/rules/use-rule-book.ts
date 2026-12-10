@@ -1,34 +1,23 @@
 'use client';
 
 import { api, request } from '@/ui/data/api';
+import { fetchRuleBook as fetchUnifiedRuleBook, type RuleBook } from '@/ui/data/books';
 import { keys, refreshProfile } from '@/ui/data/hooks';
 import { setQueryData, useQuery } from '@/ui/data/query';
-import type { Rule, RulePageMeta, RulePatch } from '@/ui/data/types';
+import type { Rule, RulePatch } from '@/ui/data/types';
 
-export interface RuleBook {
-  rules: Rule[];
-  version: number;
-}
+export type { RuleBook };
 
 export const ruleBookKey = (profileId: string) => keys.scoped(profileId, 'rule-book');
 const bookKey = ruleBookKey;
 
-export async function fetchRuleBook(profileId: string): Promise<RuleBook> {
-  const rules: Rule[] = [];
-  let version = 0;
-  for (let offset = 0; offset < 20_000; offset += 500) {
-    const page = await request<{ data: Rule[]; meta: RulePageMeta }>('/rules', {
-      query: { profileId, limit: 500, offset },
-    });
-    version = page.meta.configVersion;
-    rules.push(...page.data);
-    if (rules.length >= page.meta.total || page.data.length === 0) break;
-  }
-  return { rules, version };
-}
+export const fetchRuleBook = fetchUnifiedRuleBook;
 
 export function useRuleBook(profileId: string) {
-  return useQuery<RuleBook>(bookKey(profileId), () => fetchRuleBook(profileId), { staleTime: 3000 });
+  return useQuery<RuleBook>(bookKey(profileId), () => fetchRuleBook(profileId), {
+    staleTime: 30_000,
+    conditional: false,
+  });
 }
 
 /** Optimistically patch rules in the cached book. */

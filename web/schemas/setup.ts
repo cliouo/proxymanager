@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 
 export const SETUP_STARTER_VERSION = 'starter-v1' as const;
 

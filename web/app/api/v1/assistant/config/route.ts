@@ -16,7 +16,7 @@ export const dynamic = 'force-dynamic';
 export const GET = withProblemDetails(async () => {
   const config = await getAssistantConfig();
   if (!config) throw ProblemDetailsError.notFound('AI 助手尚未配置；请先在「AI 配置」页填入 DeepSeek 凭证。');
-  return Response.json({ data: config });
+  return Response.json({ data: config }, { headers: { 'Cache-Control': 'no-store' } });
 });
 
 export const PUT = withProblemDetails(async (request: Request) => {
@@ -35,5 +35,5 @@ export const PUT = withProblemDetails(async (request: Request) => {
   });
 
   await setAssistantConfig(merged);
-  return Response.json({ data: merged });
+  return Response.json({ data: merged }, { headers: { 'Cache-Control': 'no-store' } });
 });

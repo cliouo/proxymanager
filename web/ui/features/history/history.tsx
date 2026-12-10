@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { DataView } from '@/ui/agent';
 import { api, ApiError, errorMessage, request } from '@/ui/data/api';
-import { refreshProfile, refreshShared, useProfiles, usePools, useSources } from '@/ui/data/hooks';
+import { refreshShared, useProfiles, usePools, useSources } from '@/ui/data/hooks';
 import { useIsomorphicLayoutEffect, useQuery } from '@/ui/data/query';
 import type { AuditEvent, HistoryPage as HistoryPageData, Profile } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
@@ -44,11 +44,21 @@ import {
 
 const PAGE = LEDGER_PAGE;
 
-/* ─── clock (re-renders relative times every 30s) ────────────────────── */
+/* ─── clock (re-renders relative times every 30s while tab is visible) ── */
 
 const subscribeClock = (tick: () => void) => {
-  const timer = window.setInterval(tick, 30_000);
-  return () => window.clearInterval(timer);
+  const run = () => {
+    if (typeof document === 'undefined' || document.visibilityState === 'visible') tick();
+  };
+  const timer = window.setInterval(run, 30_000);
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') tick();
+  };
+  document.addEventListener('visibilitychange', onVisible);
+  return () => {
+    window.clearInterval(timer);
+    document.removeEventListener('visibilitychange', onVisible);
+  };
 };
 const readClock = () => Math.floor(Date.now() / 30_000) * 30_000;
 const useNow = () => useSyncExternalStore(subscribeClock, readClock, () => 0);
@@ -138,9 +148,6 @@ export function HistoryPage() {
       else notify.error(error, '撤销失败');
     } finally {
       setBusyId(null);
-      const fallback = profiles?.find((p) => p.name === 'default')?.id;
-      const pid = profiles?.some((p) => p.id === event.profileId) ? event.profileId : fallback;
-      if (pid) refreshProfile(pid);
       refreshShared();
     }
   };

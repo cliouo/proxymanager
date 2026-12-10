@@ -229,7 +229,6 @@ local generation = tonumber(ordinalRaw)
 if not generation or generation > 9007199254740990 then
   return {2, 'ordinal-generation-overflow'}
 end
-local allOrdinals = redis.call('HGETALL', KEYS[9])
 local planCursor = ordinalCursor + 4
 local sources = {}
 local sourceLookup = {}
@@ -277,31 +276,34 @@ while sourceIndex <= sourceCount do
   planCursor = planCursor + 5
   sourceIndex = sourceIndex + 1
 end
-local pairIndex = 1
-while pairIndex <= #allOrdinals do
-  local field = allOrdinals[pairIndex]
-  local colon = string.find(field, ':', 1, true)
-  if colon then
-    local storedSource = string.sub(field, 1, colon - 1)
-    local storedSourceIndex = sourceLookup[storedSource]
-    if storedSourceIndex then
-      sourceSizes[storedSourceIndex] = sourceSizes[storedSourceIndex] + 1
-      local stored = allOrdinals[pairIndex + 1]
-      if isCanonicalUnsigned(stored) then
-        local storedNumber = tonumber(stored)
-        if storedNumber and storedNumber >= 1 and storedNumber <= ${MAX_ORDINAL} then
-          if seenExistingBySource[storedSourceIndex][stored] then
-            return {2, 'ordinal-existing-duplicate'}
-          end
-          seenExistingBySource[storedSourceIndex][stored] = true
-          if storedNumber > maxExistingBySource[storedSourceIndex] then
-            maxExistingBySource[storedSourceIndex] = storedNumber
+if sourceCount > 0 then
+  local allOrdinals = redis.call('HGETALL', KEYS[9])
+  local pairIndex = 1
+  while pairIndex <= #allOrdinals do
+    local field = allOrdinals[pairIndex]
+    local colon = string.find(field, ':', 1, true)
+    if colon then
+      local storedSource = string.sub(field, 1, colon - 1)
+      local storedSourceIndex = sourceLookup[storedSource]
+      if storedSourceIndex then
+        sourceSizes[storedSourceIndex] = sourceSizes[storedSourceIndex] + 1
+        local stored = allOrdinals[pairIndex + 1]
+        if isCanonicalUnsigned(stored) then
+          local storedNumber = tonumber(stored)
+          if storedNumber and storedNumber >= 1 and storedNumber <= ${MAX_ORDINAL} then
+            if seenExistingBySource[storedSourceIndex][stored] then
+              return {2, 'ordinal-existing-duplicate'}
+            end
+            seenExistingBySource[storedSourceIndex][stored] = true
+            if storedNumber > maxExistingBySource[storedSourceIndex] then
+              maxExistingBySource[storedSourceIndex] = storedNumber
+            end
           end
         end
       end
     end
+    pairIndex = pairIndex + 2
   end
-  pairIndex = pairIndex + 2
 end
 sourceIndex = 1
 while sourceIndex <= sourceCount do

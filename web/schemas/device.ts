@@ -1,7 +1,6 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { canonicalIpLiteral, ipLiteralFamily } from '@/lib/net/ipLiteral';
 import { NAME_REGEX, NAME_HINT } from './profile';
-import { RuleCreateSchema } from './rule';
 
 /**
  * 设备 (Device) —— 挂在 profile 下的**差量实体**。
@@ -34,21 +33,20 @@ const FeatureGeneratedNameSchema = z
   .min(1)
   .max(FEATURE_NAME_MAX)
   .regex(/^[^\u0000-\u001f\u007f,]+$/, '名称不能包含逗号或控制字符');
+function isValidTailscaleCidr(value: string): boolean {
+  const match = /^([^/]+)\/((?:0|[1-9]\d{0,2}))$/u.exec(value);
+  if (!match || match[1].includes('%')) return false;
+  const family = ipLiteralFamily(match[1]);
+  return family !== 0 && Number(match[2]) <= (family === 4 ? 32 : 128);
+}
+
 const TailscaleCidrSchema = z
   .string()
   .trim()
   .min(1)
   .max(64)
   .superRefine((value, ctx) => {
-    const parsed = RuleCreateSchema.safeParse({
-      anchor: 'device-feature',
-      type: value.includes(':') ? 'IP-CIDR6' : 'IP-CIDR',
-      value,
-      policy: 'Tailscale',
-      options: ['no-resolve'],
-      source: 'manual',
-    });
-    if (!parsed.success) {
+    if (!isValidTailscaleCidr(value)) {
       ctx.addIssue({ code: 'custom', message: '必须是合法的 IPv4 或 IPv6 CIDR' });
     }
   });

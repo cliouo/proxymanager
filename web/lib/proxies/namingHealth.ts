@@ -191,6 +191,22 @@ function kindOf(field: NamingField): FieldKind {
   return 'derived';
 }
 
+function compileHealthRulePattern(
+  pattern: string,
+  cache: Map<string, RegExp | null>,
+): RegExp | null {
+  const cached = cache.get(pattern);
+  if (cached !== undefined) return cached;
+  let compiled: RegExp | null = null;
+  try {
+    compiled = new RegExp(pattern, 'i');
+  } catch {
+    compiled = null;
+  }
+  cache.set(pattern, compiled);
+  return compiled;
+}
+
 /**
  * Fields for which a SAVED rule actually matched THIS node's name — the ONLY
  * way a value earns ai-rule provenance. A rule targeting a field never
@@ -199,14 +215,13 @@ function kindOf(field: NamingField): FieldKind {
 function ruleHitsFor(
   name: string,
   rules: { pattern: string; field: 'route' | 'vendor' | 'region' | 'entry' | 'tag' }[],
+  regexCache: Map<string, RegExp | null>,
 ): Set<string> {
   const hits = new Set<string>();
   for (const rule of rules) {
-    try {
-      if (new RegExp(rule.pattern, 'i').test(name))
-        hits.add(rule.field === 'tag' ? 'tags' : rule.field);
-    } catch {
-      // schema-validated; never reachable at runtime
+    const re = compileHealthRulePattern(rule.pattern, regexCache);
+    if (re && re.test(name)) {
+      hits.add(rule.field === 'tag' ? 'tags' : rule.field);
     }
   }
   return hits;
@@ -214,7 +229,9 @@ function ruleHitsFor(
 
 /**
  * Recognize one node and return per-field facts (value + confidence +
- * provenance + ambiguity). Unknown fields are simply absent.
+ * provenance + ambiguity) plus the pre-fact-override residual base (reused by
+ * drift detection when rule sets match, eliminating 3× redundant recognizeName
+ * passes). Unknown fields are simply absent.
  */
 function factsOf(
   proxy: unknown,
@@ -223,14 +240,18 @@ function factsOf(
     field: 'route' | 'vendor' | 'region' | 'entry' | 'tag';
     value: string;
   }[],
+  regexCache: Map<string, RegExp | null>,
   savedFacts?: NodeRecognitionFacts,
-): Array<{
-  field: NamingField;
-  value: string | null;
-  confidence: FactConfidence | null;
-  kind: FieldKind;
-  ambiguous: boolean;
-}> {
+): {
+  facts: Array<{
+    field: NamingField;
+    value: string | null;
+    confidence: FactConfidence | null;
+    kind: FieldKind;
+    ambiguous: boolean;
+  }>;
+  recognizedBase: string;
+} {
   const name =
     typeof (proxy as { name?: unknown }).name === 'string'
       ? ((proxy as { name: string }).name as string)
@@ -243,13 +264,14 @@ function factsOf(
     kind: FieldKind;
     ambiguous: boolean;
   }> = [];
-  if (name === '') return out;
+  if (name === '') return { facts: out, recognizedBase: '' };
 
   // Per-NODE rule provenance: a value is ai-rule ONLY when a saved rule
   // matched THIS node's name for that field; built-in recognition on the same
   // field stays derived (C7).
-  const ruleHits = ruleHitsFor(name, rules);
-  const recognized = applyNodeRecognitionFacts(recognizeName(name, rules), savedFacts);
+  const ruleHits = ruleHitsFor(name, rules, regexCache);
+  const rawRecognized = recognizeName(name, rules);
+  const recognized = applyNodeRecognitionFacts(rawRecognized, savedFacts);
   const savedFields = new Set<string>(Object.keys(savedFacts ?? {}));
   if (savedFields.has('region')) {
     savedFields.add('region_code');
@@ -336,7 +358,7 @@ function factsOf(
       ambiguous: false,
     });
   }
-  return out;
+  return { facts: out, recognizedBase: rawRecognized.base };
 }
 
 /**
@@ -385,6 +407,7 @@ export function analyzeSourceFacts(
   // (no cross-source false collision) and every emitted identity round-trips
   // through the snapshot scope.
   const occurrenceByKey = new Map<string, number>();
+  const ruleRegexCache = new Map<string, RegExp | null>();
   for (const [key, { label, nodes }] of bySource) {
     const counts = new Map<
       NamingField,
@@ -403,6 +426,7 @@ export function analyzeSourceFacts(
     // nodeFacts (pass-2 finding): a 4-node source with 11 facts per node
     // reports nodeFactsTotal 44, never the node count.
     let factsTotal = 0;
+    const driftBases: string[] = [];
 
     for (const proxy of nodes) {
       const name =
@@ -421,7 +445,17 @@ export function analyzeSourceFacts(
       occurrenceByKey.set(key, occurrence + 1);
       const handle = nodeIdentity(rawName, fp, occurrence);
       const effective = effectiveNodeRecognition(proxy, rules, options.nodeFacts);
-      const facts = factsOf(proxy, effective.rules, effective.facts);
+      const { facts, recognizedBase } = factsOf(
+        proxy,
+        effective.rules,
+        ruleRegexCache,
+        effective.facts,
+      );
+      driftBases.push(
+        effective.rules === rules
+          ? recognizedBase
+          : recognizeName(name, rules, { computeAmbiguity: false }).base,
+      );
       factsTotal += facts.length;
       let nodeAmbiguous = false;
       for (const fact of facts) {
@@ -481,20 +515,14 @@ export function analyzeSourceFacts(
     const unavailable = fields.filter((f) => f.present === 0).map((f) => f.field);
     const partial = fields.filter((f) => f.present > 0 && f.present < f.total).map((f) => f.field);
 
-    // Drift: scan residuals for near-miss patterns (bounded).
+    // Drift: scan precomputed residuals for near-miss patterns (bounded).
     const drift: DriftReport[] = [];
     for (const { field, re } of DRIFT_PATTERNS) {
       // TRUE count tracked separately from the stored samples (pass-1
       // finding): the loop must never stop counting at the sample cap.
       let count = 0;
       const hits: string[] = [];
-      for (const proxy of nodes) {
-        const name =
-          typeof (proxy as { name?: unknown }).name === 'string'
-            ? ((proxy as { name: string }).name as string)
-            : '';
-        if (name === '') continue;
-        const base = recognizeName(name, rules).base;
+      for (const base of driftBases) {
         if (!re.test(base)) continue;
         count += 1;
         if (hits.length < DRIFT_CAP) {

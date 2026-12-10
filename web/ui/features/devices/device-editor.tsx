@@ -8,7 +8,7 @@ import { ApiError, api, errorMessage, type ConfigIssue } from '@/ui/data/api';
 import { keys, refreshProfile, useDevice, useDevicePreview, useDevices } from '@/ui/data/hooks';
 import { setQueryData } from '@/ui/data/query';
 import type { DeviceUpdate, PublicDevice } from '@/ui/data/types';
-import { CodeEditor } from '@/ui/editor/code-editor';
+import { LazyCodeEditor as CodeEditor } from '@/ui/editor/lazy-code-editor';
 import { DataView } from '@/ui/agent';
 import {
   Button,

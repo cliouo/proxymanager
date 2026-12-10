@@ -579,10 +579,13 @@ async function crossProfileWarnings(
   if (present.length === 0) return [];
   try {
     const profiles = await listProfiles();
+    const candidates = profiles.filter(
+      (profile) => profile.id !== profileId && profile.kind !== 'template',
+    );
+    const deviceLists = await Promise.all(candidates.map((profile) => listDevices(profile.id)));
     const collisions: string[] = [];
-    for (const profile of profiles) {
-      if (profile.id === profileId || profile.kind === 'template') continue;
-      for (const device of await listDevices(profile.id)) {
+    candidates.forEach((profile, index) => {
+      for (const device of deviceLists[index]) {
         if (device.id === deviceId) continue;
         const others = [device.features.tailscale, ...deviceInstances(device)].filter(
           (feature): feature is TailscaleDeviceFeature => !!feature,
@@ -593,7 +596,7 @@ async function crossProfileWarnings(
           }
         }
       }
-    }
+    });
     return collisions.length === 0
       ? []
       : [
@@ -671,7 +674,11 @@ async function putDeviceTailscaleFeatureImpl(
   profileId: string,
   deviceId: string,
   input: TailscaleDeviceFeatureUpdate,
-): Promise<TailscaleFeatureResult> {
+): Promise<{
+  feature: PublicTailscaleDeviceFeature | null;
+  savedFeature: TailscaleDeviceFeature | undefined;
+  warnings: string[];
+}> {
   await requireProfile(profileId);
   const parsed = TailscaleDeviceFeatureUpdateSchema.parse(input);
 
@@ -740,12 +747,8 @@ async function putDeviceTailscaleFeatureImpl(
   }
   return {
     feature: publicTailscale(updated.features.tailscale),
-    warnings: await tailscaleWarnings(
-      profileId,
-      deviceId,
-      [updated.features.tailscale],
-      auditWarning,
-    ),
+    savedFeature: updated.features.tailscale,
+    warnings: auditWarning ? [auditWarning] : [],
   };
 }
 
@@ -804,7 +807,11 @@ async function createDeviceTailscaleInstanceImpl(
   profileId: string,
   deviceId: string,
   input: TailscaleInstanceCreate,
-): Promise<TailscaleInstanceResult> {
+): Promise<{
+  instance: PublicTailscaleDeviceFeature;
+  savedFeature: TailscaleDeviceFeature;
+  warnings: string[];
+}> {
   await requireProfile(profileId);
   const parsed = TailscaleInstanceCreateSchema.parse(input);
 
@@ -870,7 +877,8 @@ async function createDeviceTailscaleInstanceImpl(
   }
   return {
     instance: publicInstance(created),
-    warnings: await tailscaleWarnings(profileId, deviceId, [created], auditWarning),
+    savedFeature: created,
+    warnings: auditWarning ? [auditWarning] : [],
   };
 }
 
@@ -886,7 +894,11 @@ async function putDeviceTailscaleInstanceImpl(
   deviceId: string,
   instanceId: string,
   input: TailscaleInstanceUpdate,
-): Promise<TailscaleInstanceResult> {
+): Promise<{
+  instance: PublicTailscaleDeviceFeature;
+  savedFeature: TailscaleDeviceFeature;
+  warnings: string[];
+}> {
   await requireProfile(profileId);
   const parsed = TailscaleInstanceUpdateSchema.parse(input);
 
@@ -957,7 +969,8 @@ async function putDeviceTailscaleInstanceImpl(
   }
   return {
     instance: publicInstance(saved),
-    warnings: await tailscaleWarnings(profileId, deviceId, [saved], auditWarning),
+    savedFeature: saved,
+    warnings: auditWarning ? [auditWarning] : [],
   };
 }
 
@@ -1013,14 +1026,57 @@ export const patchDevice = atomicService(patchDeviceImpl);
 
 export const deleteDevice = atomicService(deleteDeviceImpl);
 
-export const putDeviceTailscaleFeature = atomicService(putDeviceTailscaleFeatureImpl);
+const putDeviceTailscaleFeatureCommit = atomicService(putDeviceTailscaleFeatureImpl);
+export async function putDeviceTailscaleFeature(
+  profileId: string,
+  deviceId: string,
+  input: TailscaleDeviceFeatureUpdate,
+): Promise<TailscaleFeatureResult> {
+  const committed = await putDeviceTailscaleFeatureCommit(profileId, deviceId, input);
+  return {
+    feature: committed.feature,
+    warnings: [
+      ...committed.warnings,
+      ...(await crossProfileWarnings(profileId, deviceId, [committed.savedFeature])),
+    ],
+  };
+}
 
 export const deleteDeviceTailscaleFeature = atomicService(deleteDeviceTailscaleFeatureImpl);
 
-export const listDeviceTailscaleInstances = atomicService(listDeviceTailscaleInstancesImpl);
+export const listDeviceTailscaleInstances = listDeviceTailscaleInstancesImpl;
 
-export const createDeviceTailscaleInstance = atomicService(createDeviceTailscaleInstanceImpl);
+const createDeviceTailscaleInstanceCommit = atomicService(createDeviceTailscaleInstanceImpl);
+export async function createDeviceTailscaleInstance(
+  profileId: string,
+  deviceId: string,
+  input: TailscaleInstanceCreate,
+): Promise<TailscaleInstanceResult> {
+  const committed = await createDeviceTailscaleInstanceCommit(profileId, deviceId, input);
+  return {
+    instance: committed.instance,
+    warnings: [
+      ...committed.warnings,
+      ...(await crossProfileWarnings(profileId, deviceId, [committed.savedFeature])),
+    ],
+  };
+}
 
-export const putDeviceTailscaleInstance = atomicService(putDeviceTailscaleInstanceImpl);
+const putDeviceTailscaleInstanceCommit = atomicService(putDeviceTailscaleInstanceImpl);
+export async function putDeviceTailscaleInstance(
+  profileId: string,
+  deviceId: string,
+  instanceId: string,
+  input: TailscaleInstanceUpdate,
+): Promise<TailscaleInstanceResult> {
+  const committed = await putDeviceTailscaleInstanceCommit(profileId, deviceId, instanceId, input);
+  return {
+    instance: committed.instance,
+    warnings: [
+      ...committed.warnings,
+      ...(await crossProfileWarnings(profileId, deviceId, [committed.savedFeature])),
+    ],
+  };
+}
 
 export const deleteDeviceTailscaleInstance = atomicService(deleteDeviceTailscaleInstanceImpl);

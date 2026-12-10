@@ -8,7 +8,7 @@ import {
   type RuleSetCommit,
 } from '@/lib/repos/ruleSetsRepo';
 import {
-  findReferencingProfiles,
+  findReferencingProfilesAtVersion,
   preflightRuleSetChange,
   type ReferencingProfile,
 } from '@/lib/services/ruleSetGate';
@@ -78,10 +78,13 @@ async function commitRuleSetUnderGate(options: {
   /** What to persist. */
   commit: RuleSetCommit;
 }): Promise<void> {
-  const affected = await findReferencingProfiles(options.affectedNames);
+  const { version: planningVersion, affected } = await findReferencingProfilesAtVersion(
+    options.affectedNames,
+  );
   const cascadeWrites = options.cascade?.(affected);
 
   const version = await preflightRuleSetChange({
+    expectedVersion: planningVersion,
     candidateSets: options.candidate,
     cascadeWrites,
     affected,

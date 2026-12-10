@@ -1,7 +1,8 @@
 'use client';
 
 import { useMemo } from 'react';
-import { api, ApiError, request } from '@/ui/data/api';
+import { api, ApiError } from '@/ui/data/api';
+import { fetchGroupBook, type GroupBook } from '@/ui/data/books';
 import { keys, refreshProfile, refreshShared, usePools, usePreview, useSources } from '@/ui/data/hooks';
 import { getQueryData, invalidate, setQueryData, useQuery } from '@/ui/data/query';
 import type { Profile, ProxyGroup, ProxyGroupTemplate, SubscriptionAdminView } from '@/ui/data/types';
@@ -9,22 +10,14 @@ import { profileSourceIds, type CatalogLike } from './model';
 
 /* ─── versioned group list ───────────────────────────────────────────── */
 
-export interface GroupBook {
-  groups: ProxyGroup[];
-  version: number;
-}
+export type { GroupBook };
 
 export const bookKey = (profileId: string) => keys.scoped(profileId, 'groups-book');
 
-export async function fetchBook(profileId: string): Promise<GroupBook> {
-  const res = await request<{ data: ProxyGroup[]; meta: { configVersion: number } }>('/proxy-groups', {
-    query: { profileId },
-  });
-  return { groups: res.data.slice().sort((a, b) => a.rank - b.rank), version: res.meta.configVersion };
-}
+export const fetchBook = fetchGroupBook;
 
 export function useGroupBook(profileId: string) {
-  return useQuery<GroupBook>(bookKey(profileId), () => fetchBook(profileId));
+  return useQuery<GroupBook>(bookKey(profileId), () => fetchBook(profileId), { staleTime: 30_000 });
 }
 
 /** Replace one group in the cached list right away (the refetch confirms it). */
@@ -118,7 +111,7 @@ export interface NodeCatalog extends CatalogLike {
 }
 
 export function useNodeCatalog(profile: Profile): NodeCatalog {
-  const preview = usePreview(profile);
+  const preview = usePreview(profile, { view: 'meta' });
   const sources = useSources();
   const pools = usePools();
   return useMemo(() => {

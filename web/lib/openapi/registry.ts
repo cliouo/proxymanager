@@ -1,7 +1,7 @@
+import { extendZodWithOpenApi, OpenAPIRegistry } from '@asteasolutions/zod-to-openapi';
+import * as z from 'zod';
 import { ProxyGroupReorderSchema, RuleMoveSchema } from '@/schemas/reorder';
 import { ProxyGroupSchema } from '@/schemas/proxyGroup';
-import { OpenAPIRegistry } from '@asteasolutions/zod-to-openapi';
-import { z } from './zod';
 
 import {
   BaseConfigSchema,
@@ -38,6 +38,24 @@ import {
   SubscriptionSchema,
   SubscriptionUpdateSchema,
 } from '@/schemas';
+
+extendZodWithOpenApi(z);
+// Zod 4 copies ZodType.prototype methods onto instances at construction time,
+// so schemas imported from plain `zod` before this module runs need `.openapi`
+// exposed on their Zod* subclass prototypes as well.
+const openapiMethod = (z.ZodType.prototype as { openapi?: unknown }).openapi;
+if (typeof openapiMethod === 'function') {
+  for (const [key, ctor] of Object.entries(z)) {
+    if (
+      key.startsWith('Zod') &&
+      typeof ctor === 'function' &&
+      ctor.prototype &&
+      typeof (ctor.prototype as { openapi?: unknown }).openapi !== 'function'
+    ) {
+      (ctor.prototype as { openapi?: unknown }).openapi = openapiMethod;
+    }
+  }
+}
 
 export const registry = new OpenAPIRegistry();
 

@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import { DataView } from '@/ui/agent';
 import { api, request } from '@/ui/data/api';
-import { refreshShared, useAllRules, useMeta, usePolicies, useRuleSets } from '@/ui/data/hooks';
+import { refreshShared, useMeta, usePolicies, useRuleSets, useRuleSummary } from '@/ui/data/hooks';
 import type { RuleSetListItem } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
 import { formatBytes } from '@/ui/lib/format';
@@ -47,7 +47,7 @@ import {
   hostOf,
   sourceOf,
   SOURCE_LABEL,
-  usageMap,
+  usageMapFromSummary,
   usageText,
   type Behavior,
   type Usage,
@@ -64,7 +64,7 @@ export function RuleSetsView() {
   const profile = useActiveProfile();
   const pid = profile?.id ?? null;
   const list = useRuleSets(pid);
-  const rules = useAllRules(pid);
+  const summary = useRuleSummary(pid);
   const meta = useMeta(pid);
   const policies = usePolicies(pid);
 
@@ -74,7 +74,7 @@ export function RuleSetsView() {
   const [unusedOnly, setUnusedOnly] = useState(false);
 
   const sets = useMemo(() => (list.data ?? []).slice().sort((a, b) => a.name.localeCompare(b.name)), [list.data]);
-  const usage = useMemo(() => usageMap(sets, rules.data), [sets, rules.data]);
+  const usage = useMemo(() => usageMapFromSummary(sets, summary.data), [sets, summary.data]);
   const injected = sets.filter((s) => usage.get(s.name)?.injected).length;
 
   const filtered = sets.filter((set) => {
@@ -198,7 +198,7 @@ export function RuleSetsView() {
           <Checkbox checked={unusedOnly} onCheckedChange={setUnusedOnly} label="仅未使用" className="ml-1" />
           {!loading && (
             <span className="ml-auto text-xs tnum text-ink-3">
-              {sets.length} 个规则集{rules.data ? ` · ${injected} 个写入最终配置` : ''}
+              {sets.length} 个规则集{summary.data ? ` · ${injected} 个写入最终配置` : ''}
             </span>
           )}
         </div>
@@ -278,7 +278,7 @@ export function RuleSetsView() {
           ) : (
             <DataView
               label="规则集列表"
-              summary={`显示 ${filtered.length} / ${sets.length} 个规则集${rules.data ? ` · ${injected} 个写入最终配置` : ''}`}
+              summary={`显示 ${filtered.length} / ${sets.length} 个规则集${summary.data ? ` · ${injected} 个写入最终配置` : ''}`}
               items={filtered.map((set) => {
                 const src = sourceOf(set);
                 const u = usage.get(set.name);
@@ -294,7 +294,7 @@ export function RuleSetsView() {
                     key={set.id}
                     set={set}
                     usage={usage.get(set.name)}
-                    usageLoading={!rules.data}
+                    usageLoading={!summary.data}
                     onOpen={() => go({ kind: 'edit', id: set.id })}
                     onCopyHosted={hostedBase ? () => void copyHosted(set) : undefined}
                     onLocalize={() => void localize(set)}
@@ -341,7 +341,7 @@ function RuleSetRow({
   onDelete: () => void;
 }) {
   const src = sourceOf(set);
-  const used = !!usage && (usage.active.length > 0 || usage.disabled.length > 0 || usage.inBase);
+  const used = !!usage && (usage.active.length > 0 || usage.disabled.length > 0 || (usage.summaryCount ?? 0) > 0 || usage.inBase);
   const behavior = set.behavior ? BEHAVIOR_META[set.behavior as Behavior] : null;
   return (
     <li

@@ -90,8 +90,8 @@ export function CommandPalette() {
   const { data: profiles } = useProfiles();
   const { data: groups } = useGroups(pid);
   const { data: devices } = useDevices(pid);
-  const { data: sources } = useSources();
-  const { data: pools } = usePools();
+  const { data: sources } = useSources(open);
+  const { data: pools } = usePools(open);
   const { data: ruleSets } = useRuleSets(pid);
   const { data: dashboard } = useDashboard(pid);
   const { color } = useLineColors();

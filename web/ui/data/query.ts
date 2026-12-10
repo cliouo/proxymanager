@@ -1,26 +1,40 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { getAdminKey, withLowPriority } from './api';
+import { getAdminKey, withConditionalEtag, withLowPriority } from './api';
 
 /**
  * A deliberately small stale-while-revalidate cache.
  *
  *  - one entry per string key, in-flight requests are de-duplicated;
  *  - components subscribe with useSyncExternalStore (no provider needed);
- *  - `invalidate()` marks matching keys stale and refetches the mounted ones;
- *  - window focus revalidates anything older than a few seconds.
+ *  - `invalidate()` marks matching keys stale and coalesces mounted refetches;
+ *  - visibility/focus/online revalidation respects each query's `staleTime`
+ *    and sends conditional `If-None-Match` when an ETag is cached.
  */
 
 type Status = 'idle' | 'loading' | 'success' | 'error';
+
+export const DEFAULT_STALE_TIME = 30_000;
+const ERROR_COOLDOWN_MS = 5_000;
+const MAX_UNMOUNTED_ENTRIES = 80;
 
 interface Entry<T = unknown> {
   data: T | undefined;
   error: unknown;
   status: Status;
+  etag: string | undefined;
   updatedAt: number;
+  failedAt: number;
+  startedAt: number;
+  invalidatedAt: number;
+  lastAccessedAt: number;
+  staleTime: number;
+  conditional: boolean;
   promise: Promise<T> | null;
   fetcher: (() => Promise<T>) | null;
+  fetchers: Set<() => Promise<T>>;
+  staleTimes: Map<() => void, number>;
   listeners: Set<() => void>;
   version: number;
 }
@@ -34,15 +48,57 @@ function entryFor<T>(key: string): Entry<T> {
       data: undefined,
       error: undefined,
       status: 'idle',
+      etag: undefined,
       updatedAt: 0,
+      failedAt: 0,
+      startedAt: 0,
+      invalidatedAt: 0,
+      lastAccessedAt: Date.now(),
+      staleTime: DEFAULT_STALE_TIME,
+      conditional: true,
       promise: null,
       fetcher: null,
+      fetchers: new Set(),
+      staleTimes: new Map(),
       listeners: new Set(),
       version: 0,
     };
     entries.set(key, entry as Entry);
+    evictUnmountedIfNeeded(key);
+  } else {
+    entry.lastAccessedAt = Date.now();
   }
   return entry;
+}
+
+function effectiveStaleTime(entry: Entry): number {
+  if (entry.staleTimes.size === 0) return entry.staleTime;
+  let min = Infinity;
+  for (const ms of entry.staleTimes.values()) {
+    if (ms < min) min = ms;
+  }
+  return Number.isFinite(min) ? min : entry.staleTime;
+}
+
+function activeFetcherFor<T>(entry: Entry<T>): (() => Promise<T>) | null {
+  for (const fn of entry.fetchers) return fn;
+  return entry.fetcher;
+}
+
+function evictUnmountedIfNeeded(keepKey?: string): void {
+  const unmounted: Array<[string, number]> = [];
+  for (const [key, entry] of entries) {
+    if (key === keepKey) continue;
+    if (entry.listeners.size === 0 && !entry.promise) {
+      unmounted.push([key, entry.lastAccessedAt]);
+    }
+  }
+  if (unmounted.length <= MAX_UNMOUNTED_ENTRIES) return;
+  unmounted.sort((a, b) => a[1] - b[1]);
+  const toDrop = unmounted.length - MAX_UNMOUNTED_ENTRIES;
+  for (let i = 0; i < toDrop; i++) {
+    entries.delete(unmounted[i][0]);
+  }
 }
 
 function notify(entry: Entry): void {
@@ -68,7 +124,7 @@ const STORE_MAX_CHARS = 2_500_000;
 
 const PERSISTED = [
   /^(workspace-bootstrap|profiles|setup|sources|pools|templates|history:ledger)$/,
-  /^p:[^:]+:(dashboard|meta|groups|groups-book|policies|anchors|rule-summary|rule-sets|rule-book|rules-all|devices|chains|preview|summary)$/,
+  /^p:[^:]+:(dashboard|meta|groups|groups-book|policies|anchors|rule-summary|rule-sets|rule-book|rules-all|devices|chains|preview-meta|summary)$/,
 ];
 
 export function isPersistedKey(key: string): boolean {
@@ -101,7 +157,7 @@ function writeStore(): void {
   if (!owner) return;
   const rows: Array<[string, string]> = [];
   for (const [key, entry] of entries) {
-    if (entry.status !== 'success' || entry.data === undefined || !isPersistedKey(key)) continue;
+    if (entry.data === undefined || !isPersistedKey(key)) continue;
     const json = JSON.stringify(entry.data);
     if (json.length <= ENTRY_MAX_CHARS) rows.push([key, json]);
   }
@@ -166,23 +222,43 @@ export function fetchQuery<T>(
   const entry = entryFor<T>(key);
   entry.fetcher = fetcher;
   if (entry.promise && !force) return entry.promise;
-  const promise = start(fetcher).then(
-    (data) => {
+  entry.startedAt = Date.now();
+  const useEtag = entry.conditional && entry.data !== undefined ? entry.etag : undefined;
+  const run = () => withConditionalEtag(useEtag, () => start(fetcher));
+  const promise = run().then(
+    (outcome) => {
+      if (outcome.notModified) {
+        if (entry.promise === promise) {
+          entry.error = undefined;
+          entry.failedAt = 0;
+          entry.status = 'success';
+          entry.updatedAt = Date.now();
+          entry.etag = outcome.etag ?? entry.etag;
+          entry.promise = null;
+          notify(entry as Entry);
+        }
+        return entry.data as T;
+      }
       if (entry.promise === promise) {
-        entry.data = data;
+        entry.data = outcome.value;
+        entry.etag = outcome.etag;
         entry.error = undefined;
+        entry.failedAt = 0;
         entry.status = 'success';
         entry.updatedAt = Date.now();
         entry.promise = null;
         notify(entry as Entry);
         schedulePersist(key);
+        evictUnmountedIfNeeded(key);
       }
-      return data;
+      return outcome.value;
     },
     (error: unknown) => {
       if (entry.promise === promise) {
         entry.error = error;
-        entry.status = 'error';
+        entry.failedAt = Date.now();
+        // Keep status 'success' when stale data exists so SWR persistence isn't wiped on transient blips.
+        entry.status = entry.data !== undefined ? 'success' : 'error';
         entry.promise = null;
         notify(entry as Entry);
       }
@@ -190,7 +266,7 @@ export function fetchQuery<T>(
     },
   );
   entry.promise = promise;
-  if (entry.status !== 'success') entry.status = 'loading';
+  if (entry.data === undefined) entry.status = 'loading';
   notify(entry as Entry);
   return promise;
 }
@@ -205,6 +281,7 @@ export function setQueryData<T>(key: string, updater: T | ((current: T | undefin
     typeof updater === 'function' ? (updater as (current: T | undefined) => T)(entry.data) : updater;
   entry.status = 'success';
   entry.error = undefined;
+  entry.failedAt = 0;
   entry.updatedAt = Date.now();
   notify(entry as Entry);
   schedulePersist(key);
@@ -213,25 +290,58 @@ export function setQueryData<T>(key: string, updater: T | ((current: T | undefin
 type Matcher = string | RegExp | ((key: string) => boolean);
 
 function matches(key: string, matcher: Matcher): boolean {
-  if (typeof matcher === 'string') return key === matcher || key.startsWith(`${matcher}`);
+  if (typeof matcher === 'string') {
+    if (key === matcher) return true;
+    if (matcher.endsWith(':')) return key.startsWith(matcher);
+    return key.startsWith(`${matcher}:`) || key.startsWith(`${matcher}?`);
+  }
   if (matcher instanceof RegExp) return matcher.test(key);
   return matcher(key);
 }
 
-/** Mark matching keys stale; mounted ones refetch immediately. */
+const pendingInvalidations = new Set<string>();
+let invalidationScheduled = false;
+
+function flushInvalidations(): void {
+  invalidationScheduled = false;
+  const keysToRefresh = [...pendingInvalidations];
+  pendingInvalidations.clear();
+  for (const key of keysToRefresh) {
+    const entry = entries.get(key);
+    if (!entry || entry.listeners.size === 0) continue;
+    const fetcher = activeFetcherFor(entry);
+    if (!fetcher) continue;
+    // Force only if an in-flight request started *before* this invalidation;
+    // coalesce duplicate same-tick invalidations into one request.
+    const force = Boolean(entry.promise && entry.startedAt < entry.invalidatedAt);
+    fetchQuery(key, fetcher, force).catch(() => undefined);
+  }
+}
+
+/** Mark matching keys stale; mounted ones refetch coalesced in a microtask. */
 export function invalidate(...matchers: Matcher[]): void {
+  const now = Date.now();
+  let queuedAny = false;
   for (const [key, entry] of entries) {
     if (!matchers.some((m) => matches(key, m))) continue;
     entry.updatedAt = 0;
-    if (entry.listeners.size > 0 && entry.fetcher) {
-      fetchQuery(key, entry.fetcher, true).catch(() => undefined);
+    entry.failedAt = 0;
+    entry.invalidatedAt = now;
+    if (entry.listeners.size > 0 && activeFetcherFor(entry)) {
+      pendingInvalidations.add(key);
+      queuedAny = true;
     }
+  }
+  if (queuedAny && !invalidationScheduled) {
+    invalidationScheduled = true;
+    queueMicrotask(flushInvalidations);
   }
 }
 
 /** Drop everything (used on logout). */
 export function clearQueries(): void {
   entries.clear();
+  pendingInvalidations.clear();
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = null;
   try {
@@ -242,10 +352,11 @@ export function clearQueries(): void {
 }
 
 /** Start loading a key ahead of need (hover/focus intent); no-op while fresh. */
-export function prefetchQuery<T>(key: string, fetcher: () => Promise<T>, staleTime = 4000): void {
+export function prefetchQuery<T>(key: string, fetcher: () => Promise<T>, staleTime = DEFAULT_STALE_TIME): void {
   const entry = entryFor<T>(key);
+  entry.staleTime = staleTime;
   if (entry.promise) return;
-  if (entry.status === 'success' && Date.now() - entry.updatedAt < staleTime) return;
+  if (entry.data !== undefined && Date.now() - entry.updatedAt < staleTime) return;
   // Speculative: sent at low fetch priority (the entry keeps the plain fetcher
   // for later revalidation).
   fetchQuery(key, fetcher, false, (f) => withLowPriority(f)).catch(() => undefined);
@@ -253,26 +364,36 @@ export function prefetchQuery<T>(key: string, fetcher: () => Promise<T>, staleTi
 
 if (typeof window !== 'undefined') {
   const revalidateActive = () => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     const now = Date.now();
     for (const [key, entry] of entries) {
-      if (entry.listeners.size > 0 && entry.fetcher && now - entry.updatedAt > 5000) {
-        fetchQuery(key, entry.fetcher).catch(() => undefined);
+      if (entry.listeners.size === 0) continue;
+      const fetcher = activeFetcherFor(entry);
+      if (!fetcher) continue;
+      if (entry.data !== undefined && now - entry.failedAt < ERROR_COOLDOWN_MS) continue;
+      const ttl = effectiveStaleTime(entry);
+      if (now - entry.updatedAt > ttl) {
+        fetchQuery(key, fetcher).catch(() => undefined);
       }
     }
   };
   window.addEventListener('focus', revalidateActive);
+  window.addEventListener('online', revalidateActive);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') revalidateActive();
   });
 }
 
 export interface QueryOptions {
-  /** ms a cached value counts as fresh on mount (default 4s). */
+  /** ms a cached value counts as fresh on mount & focus (default 30s). */
   staleTime?: number;
   /** Keep showing the previous key's data while the next key loads. */
   keepPrevious?: boolean;
   /** Poll every n ms while mounted. */
   refreshInterval?: number;
+  /** Enable HTTP ETag / If-None-Match conditional requests (default true). */
+  conditional?: boolean;
 }
 
 export interface QueryResult<T> {
@@ -296,7 +417,7 @@ export function useQuery<T>(
   fetcher: () => Promise<T>,
   options: QueryOptions = {},
 ): QueryResult<T> {
-  const { staleTime = 4000, keepPrevious = false, refreshInterval } = options;
+  const { staleTime = DEFAULT_STALE_TIME, keepPrevious = false, refreshInterval, conditional = true } = options;
   const fetcherRef = useRef(fetcher);
   useIsomorphicLayoutEffect(() => {
     fetcherRef.current = fetcher;
@@ -308,11 +429,18 @@ export function useQuery<T>(
       if (!key) return () => undefined;
       const entry = entryFor<T>(key);
       entry.listeners.add(listener);
+      entry.fetchers.add(stableFetcher);
+      entry.staleTimes.set(listener, staleTime);
+      entry.staleTime = effectiveStaleTime(entry as Entry);
+      entry.conditional = conditional;
       return () => {
         entry.listeners.delete(listener);
+        entry.fetchers.delete(stableFetcher);
+        entry.staleTimes.delete(listener);
+        if (entry.listeners.size === 0) evictUnmountedIfNeeded();
       };
     },
-    [key],
+    [key, stableFetcher, staleTime, conditional],
   );
 
   useSyncExternalStore(
@@ -325,9 +453,12 @@ export function useQuery<T>(
     if (!key) return;
     const entry = entryFor<T>(key);
     entry.fetcher = stableFetcher;
-    const fresh = entry.status === 'success' && Date.now() - entry.updatedAt < staleTime;
-    if (!fresh) fetchQuery(key, stableFetcher).catch(() => undefined);
-  }, [key, staleTime, stableFetcher]);
+    entry.conditional = conditional;
+    const now = Date.now();
+    const fresh = entry.data !== undefined && now - entry.updatedAt < staleTime;
+    const coolingDown = entry.data !== undefined && now - entry.failedAt < ERROR_COOLDOWN_MS;
+    if (!fresh && !coolingDown) fetchQuery(key, stableFetcher).catch(() => undefined);
+  }, [key, staleTime, stableFetcher, conditional]);
 
   useEffect(() => {
     if (!key || !refreshInterval) return;
