@@ -13,10 +13,24 @@ Before using ui-sdk, read `node_modules/@ui-sdk/react/docs/llms.txt`.
 ## Proxy parser cache invariant
 
 When proxy URI parsing or subscription normalisation changes the emitted node
-set or fields, bump `FETCH_CACHE_EPOCH` in
-`lib/repos/fetchCacheRepo.ts`. The fetch cache stores already-normalised provider
-YAML. Full profile/device configs are rebuilt on every request; do not introduce
-an independent render cache that can hide a refreshed subscription body.
+set or fields, bump `FETCH_CACHE_EPOCH` in `lib/repos/fetchCacheRepo.ts`. The
+fetch cache stores already-normalised provider data (v2 structured JSON /
+legacy v1 YAML). A strongly dependency-stamped render artifact cache
+(`lib/repos/renderArtifactRepo.ts`) is permitted **only** when every hit
+(including 304 short-circuits) validates live Redis `config:version`,
+`node-ordinal-generation`, automatic deploy/build stamp
+(`VERCEL_DEPLOYMENT_ID` / build SHA + format/schema versions + keyed
+`SUB_TOKEN` HMAC), `origin`, full variant tuple, and every bound remote
+subscription's atomic `fetch-cache-meta:{k}` (`fetched_at`, `content_sha256`,
+`nowMs - fetched_at < ttl_ms`; absent meta = miss). All ordinary
+`fetch-cache:{k}` writes must go through `lib/repos/fetchCacheRepo.ts` (single
+canonical writer that atomically maintains `fetch-cache-meta:{k}`, enforced by
+architecture test; only the `config:version`-bumping CAS mode transition in
+`subscriptionsRepo.ts` writes `fetch-cache:{k}` directly). `?noCache=1` always
+bypasses the artifact cache; `guardSubToken` must execute before returning any
+304 or artifact body; `Cache-Control: no-store` remains strictly enforced on
+`/api/sub/*`; and `DISABLE_RENDER_ARTIFACT_CACHE=1` must instantly disable
+artifact reads and writes without redeploy.
 
 ## Save-time rendered-config invariant
 

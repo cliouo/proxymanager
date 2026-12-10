@@ -7,6 +7,7 @@ import {
 } from '@/lib/config/errors';
 import { assertValidDevicePatch, buildDeviceConfig } from '@/lib/engine/devicePatch';
 import { resolveConfig } from '@/lib/engine/resolve';
+import { runWithKnownConfigVersion } from '@/lib/redis/l1EntityCache';
 import { getBase } from '@/lib/repos/baseRepo';
 import { listCollections } from '@/lib/repos/collectionsRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
@@ -662,34 +663,65 @@ async function loadStableProfileState(
   }
   for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
     const version = await getConfigVersion();
-    const [profile, base, rules, proxyGroups, devices, sharedBase] = await Promise.all([
-      getProfile(profileId),
-      getBase(profileId),
-      listRules(profileId),
-      listProxyGroups(profileId),
-      listDevices(profileId),
-      loadSharedLibraryBase(version, sharedLibraries),
-    ]);
-    const { templates, ruleSets, collections } = sharedBase;
-    const effectiveProfile = profile ?? initializeProfile;
-    let subscriptions: Subscription[] = [];
-    let loadedAll = loadAllSubscriptions;
-    let loadedRefs = { ids: new Set<string>(), tags: new Set<string>() };
-    if (effectiveProfile) {
-      if (loadAllSubscriptions || !effectiveProfile.source) {
-        loadedAll = true;
-        subscriptions = await loadSubscriptionsForVersion(version, 'all', sharedLibraries);
-      } else {
-        loadedRefs = collectNeededSubscriptionRefs(
-          effectiveProfile.source,
-          collections,
-          proxyGroups,
-        );
-        subscriptions = await loadSubscriptionsForVersion(version, loadedRefs, sharedLibraries);
+    const { data: snapshot, scope } = await runWithKnownConfigVersion(version, async () => {
+      const [profile, base, rules, proxyGroups, devices, sharedBase] = await Promise.all([
+        getProfile(profileId),
+        getBase(profileId),
+        listRules(profileId),
+        listProxyGroups(profileId),
+        listDevices(profileId),
+        loadSharedLibraryBase(version, sharedLibraries),
+      ]);
+      const { templates, ruleSets, collections } = sharedBase;
+      const effectiveProfile = profile ?? initializeProfile;
+      let subscriptions: Subscription[] = [];
+      let loadedAll = loadAllSubscriptions;
+      let loadedRefs = { ids: new Set<string>(), tags: new Set<string>() };
+      if (effectiveProfile) {
+        if (loadAllSubscriptions || !effectiveProfile.source) {
+          loadedAll = true;
+          subscriptions = await loadSubscriptionsForVersion(version, 'all', sharedLibraries);
+        } else {
+          loadedRefs = collectNeededSubscriptionRefs(
+            effectiveProfile.source,
+            collections,
+            proxyGroups,
+          );
+          subscriptions = await loadSubscriptionsForVersion(version, loadedRefs, sharedLibraries);
+        }
       }
-    }
+      return {
+        profile,
+        base,
+        rules,
+        proxyGroups,
+        devices,
+        templates,
+        ruleSets,
+        collections,
+        effectiveProfile,
+        subscriptions,
+        loadedAll,
+        loadedRefs,
+      };
+    });
+    if (scope.versionDrifted) continue;
     const after = await getConfigVersion();
     if (version !== after) continue;
+    const {
+      profile,
+      base,
+      rules,
+      proxyGroups,
+      devices,
+      templates,
+      ruleSets,
+      collections,
+      effectiveProfile,
+      subscriptions,
+      loadedAll,
+      loadedRefs,
+    } = snapshot;
     if (!effectiveProfile) throw new ConfigMissingError('profile');
     if (!base && initializeBaseContent === undefined) throw new ConfigMissingError('base');
     return {

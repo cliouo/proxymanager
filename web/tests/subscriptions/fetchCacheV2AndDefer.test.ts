@@ -301,9 +301,13 @@ describe('Phase 1′ FetchCache v2 JSON, lazy stale-cache parse & defer', () => 
         },
       });
 
-      // Response resolved WITHOUT waiting for health eval; fetch-cache write already completed synchronously!
+      // Response resolved WITHOUT waiting for health eval; fetch-cache + sibling meta writes completed synchronously!
       expect(result.proxies.map((p) => p.name)).toEqual(['FRESH-01']);
-      expect(redisMocks.set).toHaveBeenCalledTimes(1);
+      expect(redisMocks.set).toHaveBeenCalledTimes(2);
+      expect(redisMocks.set.mock.calls.map(([key]) => key)).toEqual([
+        REDIS_KEYS.fetchCache(cacheKeyFor(sub)),
+        REDIS_KEYS.fetchCacheMeta(cacheKeyFor(sub)),
+      ]);
       expect(redisMocks.eval).not.toHaveBeenCalled();
       expect(deferredTasks).toHaveLength(1);
 

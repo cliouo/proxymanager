@@ -16,6 +16,12 @@ import { guardSubToken } from '@/lib/http/subGuard';
 import { TEMPLATE_NOT_DISTRIBUTABLE, isTemplateProfile } from '@/lib/profiles/kind';
 import { buildBase64Subscription, SHARE_URI_FORMAT_VERSION } from '@/lib/proxies/clashToUri';
 import { getProfileByName } from '@/lib/repos/profilesRepo';
+import {
+  buildArtifactResponse,
+  lookupRenderArtifact,
+  storeRenderArtifact,
+  type RenderArtifactVariant,
+} from '@/lib/repos/renderArtifactRepo';
 
 export const dynamic = 'force-dynamic';
 // 与 [profile] 路由同档:冷渲染(并发上游 fetch + 整份 YAML 构建)可能很久。
@@ -87,6 +93,25 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     );
   }
 
+  const ifNoneMatch = request.headers.get('if-none-match');
+  const variant: RenderArtifactVariant = {
+    profileId: record.id,
+    device,
+    format: asBase64 ? 'base64' : 'clash',
+    materialize: materialize === 'proxy-groups',
+    client: shadowrocket ? 'shadowrocket' : '',
+    strict: strict === '1',
+    origin: url.origin,
+  };
+
+  // 1-RTT pre-render dependency-stamped artifact gate (runs strictly after
+  // guardSubToken, profile identity resolution, template gating, and query
+  // validation).
+  const cachedArtifact = await lookupRenderArtifact(variant, { ifNoneMatch, noCache });
+  if (cachedArtifact.status !== 'miss') {
+    return buildArtifactResponse(cachedArtifact);
+  }
+
   const renderOpts = {
     expectedProfileId: record.id,
     providerUrlBase: `${url.origin}/api/rule-providers/${token}`,
@@ -97,11 +122,8 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     value: record,
     enumerable: false,
   });
-  const { resolved, displayName, deviceDisplayName, cache } = await renderDeviceConfig(
-    profile,
-    device,
-    renderOpts,
-  );
+  const { resolved, displayName, deviceDisplayName, cache, artifactStamp } =
+    await renderDeviceConfig(profile, device, renderOpts);
   const content =
     materialize === 'proxy-groups'
       ? materializeDynamicProxyGroups(resolved.content)
@@ -122,9 +144,15 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     // ETag depends solely on content-addressed buildId + share-URI format
     // version, so a matching If-None-Match skips YAML parse + URI encoding.
     const etag = `"${buildId}-b64v${SHARE_URI_FORMAT_VERSION}"`;
-    const ifNoneMatch = request.headers.get('if-none-match');
     if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
-      return new Response(null, { status: 304, headers: { ETag: etag, 'X-Render-Cache': cache } });
+      return new Response(null, {
+        status: 304,
+        headers: {
+          ETag: etag,
+          'Cache-Control': 'no-store',
+          'X-Render-Cache': cache,
+        },
+      });
     }
     // 完整配置里的 `proxies:` 转分享链接。个别无法表达为链接的节点会被跳过,
     // 经 X-Skipped-Nodes 如实标注 —— 与资源分发链接同一套约定。
@@ -136,16 +164,27 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
         `共 ${proxies.length} 个节点,但没有一个能表达为通用分享链接。`,
       );
     }
+    const base64Headers: Record<string, string> = {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Disposition': attachmentDisposition(`${stem}.txt`),
+      'Cache-Control': 'no-store',
+      ETag: etag,
+      'X-Build-Id': resolved.buildId,
+      'X-Proxy-Count': String(sub.lineCount),
+      ...(sub.skipped.length > 0 ? { 'X-Skipped-Nodes': String(sub.skipped.length) } : {}),
+    };
+    if (artifactStamp) {
+      await storeRenderArtifact(variant, artifactStamp, {
+        etag,
+        buildId: resolved.buildId,
+        body: sub.content,
+        headers: base64Headers,
+      });
+    }
     return new Response(sub.content, {
       status: 200,
       headers: {
-        'Content-Type': 'text/plain; charset=utf-8',
-        'Content-Disposition': attachmentDisposition(`${stem}.txt`),
-        'Cache-Control': 'no-store',
-        ETag: etag,
-        'X-Build-Id': resolved.buildId,
-        'X-Proxy-Count': String(sub.lineCount),
-        ...(sub.skipped.length > 0 ? { 'X-Skipped-Nodes': String(sub.skipped.length) } : {}),
+        ...base64Headers,
         'X-Render-Cache': cache,
       },
     });
@@ -162,26 +201,44 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
 
   const filename = custom || `${profilePart}-${device}.yaml`;
   const etag = `"${buildId}"`;
-  const ifNoneMatch = request.headers.get('if-none-match');
+  const yamlHeaders: Record<string, string> = {
+    'Content-Type': 'text/yaml; charset=utf-8',
+    'Content-Disposition': attachmentDisposition(filename),
+    'Cache-Control': 'no-store',
+    'Profile-Update-Interval': '24',
+    ETag: etag,
+    'X-Build-Id': buildId,
+    'X-Inlined-Proxy-Count': String(resolved.inlinedProxyCount),
+    ...(materialize === 'proxy-groups' ? { 'X-Proxy-Groups-Materialized': 'true' } : {}),
+  };
+
+  if (artifactStamp) {
+    await storeRenderArtifact(variant, artifactStamp, {
+      etag,
+      buildId,
+      body: content,
+      headers: yamlHeaders,
+      notModifiedHeaders: { 'X-Build-Id': buildId },
+    });
+  }
+
   if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
     return new Response(null, {
       status: 304,
-      headers: { ETag: etag, 'X-Build-Id': buildId, 'X-Render-Cache': cache },
+      headers: {
+        ETag: etag,
+        'Cache-Control': 'no-store',
+        'X-Build-Id': buildId,
+        'X-Render-Cache': cache,
+      },
     });
   }
 
   return new Response(content, {
     status: 200,
     headers: {
-      'Content-Type': 'text/yaml; charset=utf-8',
-      'Content-Disposition': attachmentDisposition(filename),
-      'Cache-Control': 'no-store',
-      'Profile-Update-Interval': '24',
-      ETag: etag,
-      'X-Build-Id': buildId,
-      'X-Inlined-Proxy-Count': String(resolved.inlinedProxyCount),
+      ...yamlHeaders,
       'X-Render-Cache': cache,
-      ...(materialize === 'proxy-groups' ? { 'X-Proxy-Groups-Materialized': 'true' } : {}),
     },
   });
 });
