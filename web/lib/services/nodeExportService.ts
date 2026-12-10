@@ -24,7 +24,8 @@ import {
   RemoteFetchAttemptError,
   SubscriptionResolutionValidationError,
 } from '@/lib/services/subscriptionResolutionErrors';
-import type { Collection, Subscription, SubscriptionTraffic } from '@/schemas';
+import type { Collection } from '@/schemas/collection';
+import type { Subscription, SubscriptionTraffic } from '@/schemas/subscription';
 
 /**
  * 节点导出服务 —— 「分发」公开链接的产物:只含 `proxies:` 的 Clash provider
@@ -35,8 +36,8 @@ import type { Collection, Subscription, SubscriptionTraffic } from '@/schemas';
  */
 
 export interface NodeExportResult {
-  /** Provider YAML(仅 `proxies:` 块),去重后。 */
-  yaml: string;
+  /** Provider YAML(仅 `proxies:` 块),去重后(惰性序列化,访问时才执行 yaml.stringify)。 */
+  readonly yaml: string;
   /** 去重 + 校验后的节点对象(与 yaml 同一份数据)—— base64 分享链接格式用。 */
   proxies: Record<string, unknown>[];
   /** 去重后的节点数。 */
@@ -162,6 +163,22 @@ export function dedupExportProxies(
   return { proxies: out, deduped, resolved };
 }
 
+function buildNodeExportResult(
+  proxies: Record<string, unknown>[],
+  rest: Omit<NodeExportResult, 'yaml' | 'proxies' | 'proxyCount'>,
+): NodeExportResult {
+  let cachedYaml: string | undefined;
+  return {
+    get yaml(): string {
+      cachedYaml ??= stringify({ proxies }, { lineWidth: 0 });
+      return cachedYaml;
+    },
+    proxies,
+    proxyCount: proxies.length,
+    ...rest,
+  };
+}
+
 /** 单订阅源的节点导出。停用的源由路由层拦下(404),这里不重复判断。 */
 export async function exportSubscriptionNodes(
   sub: Subscription,
@@ -181,16 +198,13 @@ export async function exportSubscriptionNodes(
     resolved: renamed,
   } = dedupExportProxies(result.proxies, () => managed, options.baseProxyNames);
   const proxies = validateMihomoProxyList(deduped, { allowExternalDialerProxy: true });
-  return {
-    yaml: stringify({ proxies }, { lineWidth: 0 }),
-    proxies,
-    proxyCount: proxies.length,
+  return buildNodeExportResult(proxies, {
     stale: result.stale === true,
     traffic: result.traffic,
     memberErrors: [],
     ...(dropped.length > 0 ? { deduped: dropped } : {}),
     ...(renamed.length > 0 ? { resolvedNames: renamed } : {}),
-  };
+  });
 }
 
 export interface MergedMembers {
@@ -357,13 +371,10 @@ export async function exportCollectionNodes(
   const proxies = validateMihomoProxyList(stripped, {
     allowExternalDialerProxy: true,
   });
-  return {
-    yaml: stringify({ proxies }, { lineWidth: 0 }),
-    proxies,
-    proxyCount: proxies.length,
+  return buildNodeExportResult(proxies, {
     ...(dropped.length > 0 ? { deduped: dropped } : {}),
     ...(renamed.length > 0 ? { resolvedNames: renamed } : {}),
     stale,
     memberErrors,
-  };
+  });
 }

@@ -25,7 +25,7 @@
 
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { NodeFactsSchema } from '@/schemas/nodeFacts';
 import { NamingProfileChangesSchema } from '@/schemas/namingProfileChanges';
 

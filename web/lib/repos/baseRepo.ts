@@ -1,7 +1,7 @@
 import { evalConfigMutation } from './auditedMutation';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import type { BaseConfig } from '@/schemas';
+import type { BaseConfig } from '@/schemas/base';
 
 export type BaseMeta = Omit<BaseConfig, 'content'>;
 

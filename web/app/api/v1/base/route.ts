@@ -13,7 +13,7 @@ import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import { computeEtag, parseAndValidate } from '@/lib/services/baseService';
 import { preflightProfileConfig } from '@/lib/services/configPreflight';
-import { BaseUpdateRequestSchema } from '@/schemas';
+import { BaseUpdateRequestSchema } from '@/schemas/base';
 
 export const dynamic = 'force-dynamic';
 

@@ -14,7 +14,7 @@
 import { createHash } from 'node:crypto';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { SubscriptionTrafficSchema, type SubscriptionTraffic } from '@/schemas';
+import { SubscriptionTrafficSchema, type SubscriptionTraffic } from '@/schemas/subscription';
 
 export interface FetchCacheEntry {
   /** Stored verbatim — the Clash provider YAML we normalised on the prior fetch. */

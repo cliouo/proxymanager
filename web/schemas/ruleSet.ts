@@ -34,6 +34,8 @@ export const RuleSetSchema = z.object({
   behavior: RuleSetBehaviorSchema.optional(),
   /** local only: served verbatim at /api/rule-providers/{token}/{name}. */
   content: z.string().max(MAX_RULESET_CONTENT, '规则集内容过大').default(''),
+  /** Server-managed ETag of `content` stored on hash metadata for 1-RTT 304 responses. */
+  content_etag: z.string().optional(),
   /** remote only: the external URL mihomo fetches directly. */
   url: z.string().optional(),
   /** Emitted as the declaration's `interval:` (seconds). Defaults to a day at render. */
@@ -88,6 +90,7 @@ export const RuleSetCreateSchema = RuleSetSchema.omit({
   id: true,
   updated_at: true,
   token_version: true,
+  content_etag: true,
 }).superRefine(assertRuleSetInvariants);
 /**
  * P1-5: optional fields accept `null` to CLEAR them. The client used to send
@@ -101,6 +104,7 @@ export const RuleSetUpdateSchema = RuleSetSchema.omit({
   id: true,
   updated_at: true,
   token_version: true,
+  content_etag: true,
 })
   .partial()
   .extend({

@@ -170,7 +170,7 @@ export async function safeFetchText(
 
   // Reader mode still validates the user-facing destination. The actual
   // connection below is separately resolved and pinned to r.jina.ai.
-  await resolvePublicHost(initial.hostname);
+  const initialAddresses = await resolvePublicHost(initial.hostname);
 
   let url = opts.reader ? new URL(`https://r.jina.ai/${rawUrl}`) : initial;
 
@@ -184,7 +184,8 @@ export async function safeFetchText(
       if (url.username || url.password) {
         throw ProblemDetailsError.badRequest('URL 不允许包含用户凭据。');
       }
-      const addresses = await resolvePublicHost(url.hostname);
+      const addresses =
+        hop === 0 && !opts.reader ? initialAddresses : await resolvePublicHost(url.hostname);
       const dispatcher = new Agent({
         connect: { lookup: createPinnedLookup(url.hostname, addresses) },
       });

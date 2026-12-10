@@ -1,7 +1,7 @@
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { deleteProfile, getProfile, patchProfile } from '@/lib/services/profileService';
-import { ProfileUpdateSchema } from '@/schemas';
+import { ProfileUpdateSchema } from '@/schemas/profile';
 
 export const dynamic = 'force-dynamic';
 

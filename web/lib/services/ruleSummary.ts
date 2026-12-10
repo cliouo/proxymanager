@@ -1,4 +1,4 @@
-import type { Rule } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
 import type { RuleSummary } from '@/lib/services/ruleSummaryTypes';
 export function summarizeRules(rules: Rule[]): RuleSummary {
   const anchors: Record<string, { total: number; active: number }> = Object.create(null);

@@ -1,6 +1,7 @@
 import { evalConfigMutation } from './auditedMutation';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import type { ProxyGroup, Rule } from '@/schemas';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 export interface ProfileConfigChanges {
   ruleWrites?: readonly Rule[];

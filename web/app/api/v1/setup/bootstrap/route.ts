@@ -1,7 +1,7 @@
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { bootstrapSetup } from '@/lib/services/setupService';
-import { SetupBootstrapRequestSchema } from '@/schemas';
+import { SetupBootstrapRequestSchema } from '@/schemas/setup';
 
 export const dynamic = 'force-dynamic';
 

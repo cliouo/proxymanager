@@ -7,7 +7,7 @@ import {
 } from '@/lib/repos/ordinalReservationCas';
 import { safeJsonClone, safeJsonStringify } from '@/lib/security/safeJson';
 import type { OrdinalReservationPlan } from '@/lib/services/nodeOrdinalService';
-import { CollectionSchema, type Collection } from '@/schemas';
+import { CollectionSchema, type Collection } from '@/schemas/collection';
 
 function normalise(raw: unknown): Collection | null {
   const parsed = CollectionSchema.safeParse(raw);

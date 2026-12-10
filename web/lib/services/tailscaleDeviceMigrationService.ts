@@ -7,14 +7,9 @@ import { computeEtag } from '@/lib/services/baseService';
 import { getProfileByName } from '@/lib/repos/profilesRepo';
 import { commitTailscaleDeviceMigration } from '@/lib/repos/tailscaleDeviceMigrationRepo';
 import { preflightProfileConfig, type ProfileConfigState } from '@/lib/services/configPreflight';
-import {
-  TailscaleDeviceFeatureSchema,
-  publicDeviceFeatures,
-  type Device,
-  type ProxyGroup,
-  type Rule,
-  type TailscaleDeviceFeature,
-} from '@/schemas';
+import { TailscaleDeviceFeatureSchema, publicDeviceFeatures, type Device, type TailscaleDeviceFeature } from '@/schemas/device';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 const TAILNET_CIDR = '100.64.0.0/10';
 const SUPPORTED_NODE_KEYS = new Set([

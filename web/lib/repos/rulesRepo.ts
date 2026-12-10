@@ -3,7 +3,7 @@ import { commitProfileConfigChanges } from './profileConfigMutationRepo';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import type { Rule } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
 
 // Writes change config:version atomically; upserts assign that committed generation
 // as the entity revision, including script/clone callers outside the save service.

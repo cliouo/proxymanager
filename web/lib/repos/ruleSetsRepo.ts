@@ -1,7 +1,9 @@
 import { evalConfigMutation } from './auditedMutation';
+import { contentEtag } from '@/lib/http/etag';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import type { Rule, RuleSet } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
+import type { RuleSet } from '@/schemas/ruleSet';
 
 /**
  * Storage layout (since the content split):
@@ -15,9 +17,20 @@ import type { Rule, RuleSet } from '@/schemas';
  * is scripts/migrate-rule-set-content.ts).
  */
 
-/** Hash value to store: the meta record with the body stripped. */
-function toMeta(set: RuleSet): RuleSet {
+/** Read-side meta view: strips any legacy embedded body without mutating ETag metadata. */
+function stripContent(set: RuleSet): RuleSet {
   return { ...set, content: '' };
+}
+
+/** Hash value to store: meta record with body stripped and fresh `content_etag` for local sets. */
+function toStoredMeta(set: RuleSet): RuleSet {
+  const meta: RuleSet = { ...set, content: '' };
+  if (meta.source === 'remote') {
+    delete meta.content_etag;
+    return meta;
+  }
+  meta.content_etag = contentEtag(set.content ?? '');
+  return meta;
 }
 
 /**
@@ -30,7 +43,7 @@ export async function listRuleSets(): Promise<RuleSet[]> {
   const all = await getRedis().hgetall<Record<string, RuleSet>>(REDIS_KEYS.ruleSets);
   if (!all) return [];
   return Object.values(all)
-    .map(toMeta)
+    .map(stripContent)
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
@@ -91,7 +104,7 @@ export async function getRuleSetByName(name: string): Promise<RuleSet | null> {
 export async function upsertRuleSet(set: RuleSet): Promise<void> {
   await getRedis()
     .multi()
-    .hset(REDIS_KEYS.ruleSets, { [set.id]: toMeta(set) })
+    .hset(REDIS_KEYS.ruleSets, { [set.id]: toStoredMeta(set) })
     .set(REDIS_KEYS.ruleSetContent(set.id), set.content ?? '')
     .incr(REDIS_KEYS.configVersion)
     .exec();
@@ -191,7 +204,7 @@ export async function commitRuleSetChange(
     String(expectedVersion),
     change.write ? 'write' : 'delete',
     targetId,
-    change.write ? JSON.stringify(toMeta(change.write)) : '',
+    change.write ? JSON.stringify(toStoredMeta(change.write)) : '',
     change.write?.content ?? '',
     String(groups.length),
   ];

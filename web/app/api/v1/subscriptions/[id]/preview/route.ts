@@ -12,7 +12,7 @@ import { dedupExportProxies } from '@/lib/services/nodeExportService';
 import { resolveOrdinalsFor } from '@/lib/services/nodeOrdinalService';
 import { resolveSubscriptionProxiesRaw } from '@/lib/services/subscriptionFetcher';
 import { getSubscription } from '@/lib/services/subscriptionService';
-import { isActiveCurrentRenameTemplateOperator, OperatorListSchema } from '@/schemas';
+import { isActiveCurrentRenameTemplateOperator, OperatorListSchema } from '@/schemas/operator';
 
 export const dynamic = 'force-dynamic';
 // P3-18: fetches the upstream + runs the operator pipeline; explicit ceiling.

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RuleSet } from '@/schemas';
+import { contentEtag } from '@/lib/http/etag';
+import type { RuleSet } from '@/schemas/ruleSet';
 
 /**
  * Repo-level coverage of the content split:
@@ -60,6 +61,23 @@ const fakeRedis = {
   del: async (...args: Parameters<typeof base.del>) => {
     standaloneWrites += 1;
     return base.del(...args);
+  },
+  eval: async (_script: string, _keys: string[], args: string[]) => {
+    const expected = Number(args[0]);
+    const current = counters.get('config:version') ?? 0;
+    if (current !== expected) return [0, String(current)];
+    const mode = args[1];
+    const targetId = args[2];
+    if (mode === 'write') {
+      hash.set(targetId, JSON.parse(args[3]) as RuleSet);
+      kv.set(contentKey(targetId), args[4]);
+    } else if (mode === 'delete') {
+      hash.delete(targetId);
+      kv.delete(contentKey(targetId));
+    }
+    const next = current + 1;
+    counters.set('config:version', next);
+    return [1, String(next)];
   },
   incr: async (...args: Parameters<typeof base.incr>) => {
     standaloneWrites += 1;
@@ -153,6 +171,22 @@ describe('upsertRuleSet (new format writes)', () => {
     const set = makeSet({ source: 'remote', url: 'https://x/y.yaml', content: '' });
     await repo.upsertRuleSet(set);
     expect(kv.get(contentKey(set.id))).toBe('');
+    expect(hash.get(set.id)?.content_etag).toBeUndefined();
+  });
+
+  it('persists content_etag on hash meta and bumps it whenever content updates', async () => {
+    const set = makeSet({ content: 'payload:\n  - DOMAIN,a.example\n' });
+    await repo.upsertRuleSet(set);
+    const firstEtag = contentEtag(set.content);
+    expect(hash.get(set.id)?.content_etag).toBe(firstEtag);
+
+    const updated = { ...set, content: 'payload:\n  - DOMAIN,b.example\n', content_etag: firstEtag };
+    const committed = await repo.commitRuleSetChange({ write: updated }, 1);
+    expect(committed).toEqual({ ok: true, currentVersion: 2 });
+    const secondEtag = contentEtag(updated.content);
+    expect(secondEtag).not.toBe(firstEtag);
+    expect(hash.get(set.id)?.content_etag).toBe(secondEtag);
+    expect((await repo.listRuleSets())[0]?.content_etag).toBe(secondEtag);
   });
 });
 

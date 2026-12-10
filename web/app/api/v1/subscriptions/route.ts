@@ -7,7 +7,7 @@ import {
   projectSubscriptionAdminView,
 } from '@/lib/services/subscriptionService';
 import { getSubscriptionFetchHealth } from '@/lib/repos/subscriptionFetchHealthRepo';
-import { effectiveSubscriptionRefreshMode, SubscriptionCreateSchema } from '@/schemas';
+import { effectiveSubscriptionRefreshMode, SubscriptionCreateSchema } from '@/schemas/subscription';
 
 export const dynamic = 'force-dynamic';
 

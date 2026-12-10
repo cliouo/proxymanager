@@ -4,7 +4,7 @@ import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { buildEvents, persistBuiltEvents, trimEvents, type RecordInput } from './auditRepo';
-import type { AuditEvent } from '@/schemas';
+import type { AuditEvent } from '@/schemas/audit';
 
 export async function afterConfigCommit(effect: () => Promise<unknown>): Promise<void> {
   const context = planning.getStore();

@@ -7,7 +7,7 @@ import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { dispatch } from '@/lib/scenarios/_shared/dispatch';
 import { listRuleSets } from '@/lib/services/ruleSetService';
 import { resolveActor } from '@/lib/services/rulesService';
-import type { RuleSet } from '@/schemas';
+import type { RuleSet } from '@/schemas/ruleSet';
 
 export const dynamic = 'force-dynamic';
 

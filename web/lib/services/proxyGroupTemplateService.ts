@@ -9,13 +9,7 @@ import {
   upsertProxyGroupTemplate,
 } from '@/lib/repos/proxyGroupTemplatesRepo';
 import { invalidateResolvedSnapshot } from '@/lib/repos/resolvedRepo';
-import {
-  ProxyGroupTemplateCreateSchema,
-  ProxyGroupTemplateUpdateSchema,
-  type ProxyGroupTemplate,
-  type ProxyGroupTemplateCreate,
-  type ProxyGroupTemplateUpdate,
-} from '@/schemas';
+import { ProxyGroupTemplateCreateSchema, ProxyGroupTemplateUpdateSchema, type ProxyGroupTemplate, type ProxyGroupTemplateCreate, type ProxyGroupTemplateUpdate } from '@/schemas/proxyGroup';
 
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);

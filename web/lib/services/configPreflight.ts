@@ -31,16 +31,13 @@ import {
 import { resolveSubscriptionProxies } from '@/lib/services/subscriptionFetcher';
 import type { FetchSubscriptionProxiesResult, SubscriptionRawSnapshot } from '@/lib/services/subscriptionFetcher';
 import { safeJsonStringify } from '@/lib/security/safeJson';
-import type {
-  Collection,
-  Device,
-  Profile,
-  ProxyGroup,
-  ProxyGroupTemplate,
-  Rule,
-  RuleSet,
-  Subscription,
-} from '@/schemas';
+import type { Collection } from '@/schemas/collection';
+import type { Device } from '@/schemas/device';
+import type { Profile } from '@/schemas/profile';
+import type { ProxyGroup, ProxyGroupTemplate } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
+import type { RuleSet } from '@/schemas/ruleSet';
+import type { Subscription } from '@/schemas/subscription';
 
 /** A complete, storage-independent view of one profile's render inputs. */
 export interface ProfileConfigState {
@@ -64,7 +61,7 @@ export interface ProfileConfigState {
   devices: Device[];
 }
 
-export type ProfileConfigCandidate = Partial<Omit<ProfileConfigState, 'profile'>>;
+export type ProfileConfigCandidate = Partial<ProfileConfigState>;
 
 export interface ConfigPreflightResult {
   /** Global generation that the returned candidate was built from. */
@@ -83,11 +80,17 @@ export interface ConfigPreflightResult {
   buildId: string;
 }
 
-type SharedLibraries = Pick<
+type SharedLibraryBase = Pick<
   ProfileConfigState,
-  'subscriptions' | 'templates' | 'ruleSets' | 'collections'
+  'templates' | 'ruleSets' | 'collections'
 >;
-export type SharedLibrarySnapshot = Map<number, Promise<SharedLibraries>>;
+interface SharedLibraryCacheEntry {
+  base: Promise<SharedLibraryBase>;
+  allSubscriptions?: Promise<Subscription[]>;
+  filteredSubscriptions: Map<string, Promise<Subscription[]>>;
+}
+export type SharedLibrarySnapshot = Map<number, SharedLibraryCacheEntry>;
+
 function cloneLibrary<T>(value: T): T {
   if (Array.isArray(value)) return value.map(cloneLibrary) as T;
   if (value && typeof value === 'object')
@@ -99,29 +102,121 @@ function cloneLibrary<T>(value: T): T {
     ) as T;
   return value;
 }
-async function loadSharedLibraries(
+
+function collectNeededSubscriptionRefs(
+  source: Profile['source'] | undefined,
+  collections: readonly Collection[],
+  proxyGroups: readonly ProxyGroup[],
+): { ids: Set<string>; tags: Set<string> } {
+  const ids = new Set<string>();
+  const tags = new Set<string>();
+  const addCollectionRefs = (collectionId: string) => {
+    const col = collections.find((c) => c.id === collectionId);
+    if (!col) return;
+    for (const id of col.subscription_ids) ids.add(id);
+    for (const tag of col.subscription_tags) tags.add(tag);
+  };
+  if (source?.type === 'subscription') {
+    ids.add(source.id);
+  } else if (source?.type === 'collection') {
+    addCollectionRefs(source.id);
+  }
+  for (const group of proxyGroups) {
+    if (group.kind === 'single-sub' && group.bound_subscription_id) {
+      ids.add(group.bound_subscription_id);
+    }
+    if (group.bound_collection_id) {
+      addCollectionRefs(group.bound_collection_id);
+    }
+  }
+  return { ids, tags };
+}
+
+function subscriptionFilterCacheKey(ids: ReadonlySet<string>, tags: ReadonlySet<string>): string {
+  const sortedIds = [...ids].sort().join(',');
+  const sortedTags = [...tags].sort().join(',');
+  return `ids:${sortedIds}|tags:${sortedTags}`;
+}
+
+function getOrCreateCacheEntry(
   version: number,
   cache?: SharedLibrarySnapshot,
-): Promise<SharedLibraries> {
-  const hit = cache?.get(version);
-  if (hit) return cloneLibrary(await hit);
-  const pending = Promise.all([
-    listSubscriptions(),
+): SharedLibraryCacheEntry | undefined {
+  if (!cache) return undefined;
+  let entry = cache.get(version);
+  if (!entry) {
+    entry = {
+      base: Promise.all([
+        listProxyGroupTemplates(),
+        listRuleSets(),
+        listCollections(),
+      ]).then(([templates, ruleSets, collections]) => ({
+        templates,
+        ruleSets,
+        collections,
+      })),
+      filteredSubscriptions: new Map(),
+    };
+    cache.set(version, entry);
+  }
+  return entry;
+}
+
+async function loadSharedLibraryBase(
+  version: number,
+  cache?: SharedLibrarySnapshot,
+): Promise<SharedLibraryBase> {
+  const entry = getOrCreateCacheEntry(version, cache);
+  if (entry) return cloneLibrary(await entry.base);
+  const [templates, ruleSets, collections] = await Promise.all([
     listProxyGroupTemplates(),
     listRuleSets(),
     listCollections(),
-  ]).then(([subscriptions, templates, ruleSets, collections]) => ({
-    subscriptions,
-    templates,
-    ruleSets,
-    collections,
-  }));
-  cache?.set(version, pending);
-  return cloneLibrary(await pending);
+  ]);
+  return { templates, ruleSets, collections };
+}
+
+async function loadSubscriptionsForVersion(
+  version: number,
+  filter: { ids: ReadonlySet<string>; tags: ReadonlySet<string> } | 'all',
+  cache?: SharedLibrarySnapshot,
+): Promise<Subscription[]> {
+  if (filter !== 'all' && filter.ids.size === 0 && filter.tags.size === 0) {
+    return [];
+  }
+  const entry = getOrCreateCacheEntry(version, cache);
+  if (filter === 'all') {
+    if (entry) {
+      entry.allSubscriptions ??= listSubscriptions();
+      return cloneLibrary(await entry.allSubscriptions);
+    }
+    return listSubscriptions();
+  }
+  if (entry) {
+    if (entry.allSubscriptions) {
+      const all = await entry.allSubscriptions;
+      return cloneLibrary(
+        all.filter(
+          (sub) =>
+            filter.ids.has(sub.id) || sub.tags.some((tag) => filter.tags.has(tag)),
+        ),
+      );
+    }
+    const key = subscriptionFilterCacheKey(filter.ids, filter.tags);
+    let pending = entry.filteredSubscriptions.get(key);
+    if (!pending) {
+      pending = listSubscriptions({ ids: filter.ids, tags: filter.tags });
+      entry.filteredSubscriptions.set(key, pending);
+    }
+    return cloneLibrary(await pending);
+  }
+  return listSubscriptions({ ids: filter.ids, tags: filter.tags });
 }
 
 export interface ConfigPreflightOptions {
   sharedLibraries?: SharedLibrarySnapshot;
+  /** Load all workspace subscriptions (used by shared subscription mutations). */
+  loadAllSubscriptions?: boolean;
   /** Shared by every affected profile in one outer save. */
   ordinalPlanningSession?: OrdinalPlanningSession;
   /**
@@ -295,14 +390,52 @@ export async function preflightProfileConfig(
   buildCandidate: ConfigCandidateBuilder,
   options: ConfigPreflightOptions = {},
 ): Promise<ConfigPreflightResult> {
-  const { version, state, profileExisted, baseExisted } = await loadStableProfileState(
+  const {
+    version,
+    state,
+    profileExisted,
+    baseExisted,
+    loadedAllSubscriptions,
+    loadedRefs,
+  } = await loadStableProfileState(
     profileId,
     options.initializeProfile,
     options.initializeBaseContent,
     options.sharedLibraries,
+    options.loadAllSubscriptions,
   );
   const patch = await buildCandidate(state);
   const candidate: ProfileConfigState = { ...state, ...patch };
+  if (!loadedAllSubscriptions && patch.subscriptions === undefined) {
+    const candidateRefs = collectNeededSubscriptionRefs(
+      candidate.profile.source,
+      candidate.collections,
+      candidate.proxyGroups,
+    );
+    const missingIds = new Set<string>();
+    const missingTags = new Set<string>();
+    for (const id of candidateRefs.ids) {
+      if (!loadedRefs.ids.has(id)) missingIds.add(id);
+    }
+    for (const tag of candidateRefs.tags) {
+      if (!loadedRefs.tags.has(tag)) missingTags.add(tag);
+    }
+    if (missingIds.size > 0 || missingTags.size > 0) {
+      const extra = await loadSubscriptionsForVersion(
+        version,
+        { ids: missingIds, tags: missingTags },
+        options.sharedLibraries,
+      );
+      if ((await getConfigVersion()) !== version) {
+        throw new ConfigPreflightUnavailableError();
+      }
+      if (extra.length > 0) {
+        const byId = new Map(candidate.subscriptions.map((sub) => [sub.id, sub]));
+        for (const sub of extra) byId.set(sub.id, sub);
+        candidate.subscriptions = [...byId.values()].sort((a, b) => a.name.localeCompare(b.name));
+      }
+    }
+  }
   // Only node-pipeline saves supply a shared session and consume its sealed
   // reservation plan in the same CAS. Ordinary base/rule/device preflights
   // validate names read-only but must not become dependent on ordinal-store
@@ -515,36 +648,58 @@ async function loadStableProfileState(
   initializeProfile?: Profile,
   initializeBaseContent?: string,
   sharedLibraries?: SharedLibrarySnapshot,
+  loadAllSubscriptions = false,
 ): Promise<{
   version: number;
   state: ProfileConfigState;
   profileExisted: boolean;
   baseExisted: boolean;
+  loadedAllSubscriptions: boolean;
+  loadedRefs: { ids: Set<string>; tags: Set<string> };
 }> {
   if (initializeProfile && initializeProfile.id !== profileId) {
     throw new Error('Initial profile id must match the preflight profile id.');
   }
   for (let attempt = 0; attempt < SNAPSHOT_READ_ATTEMPTS; attempt += 1) {
     const version = await getConfigVersion();
-    const [profile, base, rules, proxyGroups, devices, shared] = await Promise.all([
+    const [profile, base, rules, proxyGroups, devices, sharedBase] = await Promise.all([
       getProfile(profileId),
       getBase(profileId),
       listRules(profileId),
       listProxyGroups(profileId),
       listDevices(profileId),
-      loadSharedLibraries(version, sharedLibraries),
+      loadSharedLibraryBase(version, sharedLibraries),
     ]);
-    const { subscriptions, templates, ruleSets, collections } = shared;
+    const { templates, ruleSets, collections } = sharedBase;
+    const effectiveProfile = profile ?? initializeProfile;
+    let subscriptions: Subscription[] = [];
+    let loadedAll = loadAllSubscriptions;
+    let loadedRefs = { ids: new Set<string>(), tags: new Set<string>() };
+    if (effectiveProfile) {
+      if (loadAllSubscriptions || !effectiveProfile.source) {
+        loadedAll = true;
+        subscriptions = await loadSubscriptionsForVersion(version, 'all', sharedLibraries);
+      } else {
+        loadedRefs = collectNeededSubscriptionRefs(
+          effectiveProfile.source,
+          collections,
+          proxyGroups,
+        );
+        subscriptions = await loadSubscriptionsForVersion(version, loadedRefs, sharedLibraries);
+      }
+    }
     const after = await getConfigVersion();
     if (version !== after) continue;
-    if (!profile && !initializeProfile) throw new ConfigMissingError('profile');
+    if (!effectiveProfile) throw new ConfigMissingError('profile');
     if (!base && initializeBaseContent === undefined) throw new ConfigMissingError('base');
     return {
       version,
       profileExisted: profile !== null,
       baseExisted: base !== null,
+      loadedAllSubscriptions: loadedAll,
+      loadedRefs,
       state: {
-        profile: profile ?? initializeProfile!,
+        profile: effectiveProfile,
         baseContent: base?.content ?? initializeBaseContent!,
         rules,
         subscriptions,

@@ -1,7 +1,7 @@
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { createDevice, listProfileDevices, publicDevice } from '@/lib/services/deviceService';
-import { DeviceCreateSchema } from '@/schemas';
+import { DeviceCreateSchema } from '@/schemas/device';
 
 export const dynamic = 'force-dynamic';
 

@@ -11,12 +11,7 @@ import {
 } from '@/lib/services/subscriptionService';
 import { restoreUnchangedNamingRows } from '@/lib/services/namingRoundTrip';
 import { getSubscriptionFetchHealth } from '@/lib/repos/subscriptionFetchHealthRepo';
-import {
-  effectiveSubscriptionRefreshMode,
-  SubscriptionCreateSchema,
-  SubscriptionUpdateSchema,
-  type Subscription,
-} from '@/schemas';
+import { effectiveSubscriptionRefreshMode, SubscriptionCreateSchema, SubscriptionUpdateSchema, type Subscription } from '@/schemas/subscription';
 
 export const dynamic = 'force-dynamic';
 

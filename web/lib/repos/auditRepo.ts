@@ -2,7 +2,7 @@ import { mutationPlanning } from './mutationContext';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import type { AuditEvent, AuditTarget } from '@/schemas';
+import type { AuditEvent, AuditTarget } from '@/schemas/audit';
 
 const MAX_EVENTS = 1000;
 

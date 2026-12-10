@@ -19,14 +19,7 @@ import { createHash } from 'node:crypto';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
 import { safeJsonStringify } from '@/lib/security/safeJson';
-import {
-  SubscriptionFetchHealthSchema,
-  effectiveFetchFailurePolicy,
-  effectiveSubscriptionCustomHeaders,
-  subscriptionUserAgent,
-  type Subscription,
-  type SubscriptionFetchHealth,
-} from '@/schemas';
+import { SubscriptionFetchHealthSchema, effectiveFetchFailurePolicy, effectiveSubscriptionCustomHeaders, subscriptionUserAgent, type Subscription, type SubscriptionFetchHealth } from '@/schemas/subscription';
 
 /** Health expires seven days after the last actual attempt. */
 export const HEALTH_TTL_SECONDS = 7 * 24 * 60 * 60;

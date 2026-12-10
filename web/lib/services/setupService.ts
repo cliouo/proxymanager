@@ -13,23 +13,11 @@ import {
 import { computeEtag } from '@/lib/services/baseService';
 import { preflightProfileConfig } from '@/lib/services/configPreflight';
 import { buildStarterBlueprint, STARTER_PROFILE_ID } from '@/lib/setup/starterBlueprint';
-import {
-  BaseConfigSchema,
-  ProfileSchema,
-  ProxyGroupSchema,
-  RuleSchema,
-  SETUP_STARTER_VERSION,
-  SetupBootstrapRequestSchema,
-  SetupProvenanceSchema,
-  type Profile,
-  type ProxyGroup,
-  type Rule,
-  type SetupApiStatus,
-  type SetupBootstrapApiResponse,
-  type SetupBootstrapRequest,
-  type SetupDiagnostic,
-  type SetupProvenance,
-} from '@/schemas';
+import { BaseConfigSchema } from '@/schemas/base';
+import { ProfileSchema, type Profile } from '@/schemas/profile';
+import { ProxyGroupSchema, type ProxyGroup } from '@/schemas/proxyGroup';
+import { RuleSchema, type Rule } from '@/schemas/rule';
+import { SETUP_STARTER_VERSION, SetupBootstrapRequestSchema, SetupProvenanceSchema, type SetupApiStatus, type SetupBootstrapApiResponse, type SetupBootstrapRequest, type SetupDiagnostic, type SetupProvenance } from '@/schemas/setup';
 
 const SNAPSHOT_ATTEMPTS = 3;
 const BaseMetaSchema = BaseConfigSchema.omit({ content: true });

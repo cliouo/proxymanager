@@ -28,7 +28,9 @@ import {
   type SharedLibrarySnapshot,
   type SubscriptionPreflightSnapshot,
 } from '@/lib/services/configPreflight';
-import type { Profile, Rule, RuleSet } from '@/schemas';
+import type { Profile } from '@/schemas/profile';
+import type { Rule } from '@/schemas/rule';
+import type { RuleSet } from '@/schemas/ruleSet';
 
 const PREFLIGHT_CONCURRENCY = 4;
 const DISCOVERY_SNAPSHOT_ATTEMPTS = 3;

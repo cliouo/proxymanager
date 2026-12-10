@@ -12,7 +12,7 @@ import { getProfileByName } from '@/lib/repos/profilesRepo';
 import { computeNextRank, resolveActor } from '@/lib/services/rulesService';
 import { preflightAndCommitProfileChanges } from '@/lib/services/profileConfigMutationService';
 import { undoDeviceEvent } from '@/lib/services/deviceService';
-import { DEFAULT_PROFILE_NAME } from '@/schemas';
+import { DEFAULT_PROFILE_NAME } from '@/schemas/profile';
 
 export const dynamic = 'force-dynamic';
 

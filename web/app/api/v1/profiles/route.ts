@@ -2,7 +2,7 @@ import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { createProfile, listProfiles } from '@/lib/services/profileService';
-import { ProfileCreateSchema } from '@/schemas';
+import { ProfileCreateSchema } from '@/schemas/profile';
 
 export const dynamic = 'force-dynamic';
 

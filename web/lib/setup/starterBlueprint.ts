@@ -1,14 +1,9 @@
 import { parseBase } from '@/lib/engine/parser';
 import { computeEtag } from '@/lib/services/baseService';
-import {
-  ProfileSchema,
-  ProxyGroupSchema,
-  RuleSchema,
-  SETUP_STARTER_VERSION,
-  type Profile,
-  type ProxyGroup,
-  type Rule,
-} from '@/schemas';
+import { ProfileSchema, type Profile } from '@/schemas/profile';
+import { ProxyGroupSchema, type ProxyGroup } from '@/schemas/proxyGroup';
+import { RuleSchema, type Rule } from '@/schemas/rule';
+import { SETUP_STARTER_VERSION } from '@/schemas/setup';
 import type { BaseMeta } from '@/lib/repos/baseRepo';
 
 export const STARTER_BLUEPRINT_ID = 'starter';

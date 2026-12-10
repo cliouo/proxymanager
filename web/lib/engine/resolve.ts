@@ -38,19 +38,13 @@ import {
   type YAMLMap,
   type YAMLSeq,
 } from 'yaml';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { ConfigValidationError, type ConfigValidationIssue } from '@/lib/config/errors';
-import {
-  assertMergedRuleRenderable,
-  mergeWithTemplate,
-  ProxyGroupExcludeTypeSchema,
-  type Collection,
-  type ProfileSource,
-  type ProxyGroup,
-  type ProxyGroupTemplate,
-  type Rule,
-  type Subscription,
-} from '@/schemas';
+import { assertMergedRuleRenderable, type Rule } from '@/schemas/rule';
+import { mergeWithTemplate, ProxyGroupExcludeTypeSchema, type ProxyGroup, type ProxyGroupTemplate } from '@/schemas/proxyGroup';
+import type { Collection } from '@/schemas/collection';
+import type { ProfileSource } from '@/schemas/profile';
+import type { Subscription } from '@/schemas/subscription';
 import {
   invalidateResolvedSnapshot,
   setResolvedSnapshot,
@@ -91,7 +85,7 @@ import {
   validateMihomoProxyList,
   type MihomoProxyValidationOptions,
 } from '@/lib/proxies/mihomoProxyValidator';
-import type { Operator } from '@/schemas';
+import type { Operator } from '@/schemas/operator';
 import { parseBaseDocument } from './parser';
 import {
   referencedProviderNames,

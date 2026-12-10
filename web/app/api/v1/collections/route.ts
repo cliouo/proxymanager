@@ -5,7 +5,7 @@ import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listSubscriptions } from '@/lib/services/subscriptionService';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { createCollection, listCollections } from '@/lib/services/collectionService';
-import { CollectionCreateSchema } from '@/schemas';
+import { CollectionCreateSchema } from '@/schemas/collection';
 
 export const dynamic = 'force-dynamic';
 

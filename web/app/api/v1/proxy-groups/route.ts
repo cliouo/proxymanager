@@ -4,7 +4,7 @@ import { resolveScopeProfile } from '@/lib/profileScope';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { createProxyGroup, listProxyGroups } from '@/lib/services/proxyGroupService';
 import { versionedRead } from '@/lib/services/versionedRead';
-import { ProxyGroupCreateSchema } from '@/schemas';
+import { ProxyGroupCreateSchema } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
 

@@ -17,7 +17,7 @@ import { getCollection, listCollections } from '@/lib/services/collectionService
 import { enabledCollectionMemberSubs } from '@/lib/engine/resolve';
 import { buildRawScope, buildTargetRefScope } from '@/lib/proxies/handleScopes';
 import { createHash } from 'node:crypto';
-import type { Profile } from '@/schemas';
+import type { Profile } from '@/schemas/profile';
 
 export interface NamingTarget {
   type: 'subscription' | 'collection';

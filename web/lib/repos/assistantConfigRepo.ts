@@ -1,6 +1,6 @@
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { AssistantConfigSchema, type AssistantConfig } from '@/schemas';
+import { AssistantConfigSchema, type AssistantConfig } from '@/schemas/assistant';
 
 /**
  * Single-blob store for the assistant's DeepSeek config. One user, so no

@@ -1,7 +1,7 @@
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
 import type { BaseMeta } from '@/lib/repos/baseRepo';
-import type { Device } from '@/schemas';
+import type { Device } from '@/schemas/device';
 
 export interface TailscaleDeviceMigrationCommit {
   expectedVersion: number;

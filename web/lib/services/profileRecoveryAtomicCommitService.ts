@@ -4,7 +4,10 @@ import { REDIS_KEYS } from '@/lib/redis/keys';
 import { restoreRawOperators } from '@/lib/repos/rawOperators';
 import { safeJsonStringify } from '@/lib/security/safeJson';
 import type { BaseMeta } from '@/lib/repos/baseRepo';
-import type { AuditEvent, AuditTarget, ProxyGroup, Rule, Subscription } from '@/schemas';
+import type { AuditEvent, AuditTarget } from '@/schemas/audit';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
+import type { Subscription } from '@/schemas/subscription';
 
 export interface AtomicProfileRecoveryPlan {
   baseContent: string;

@@ -9,7 +9,8 @@ import {
 } from '@/lib/repos/fetchCacheRepo';
 import { safeJsonStringify } from '@/lib/security/safeJson';
 import type { OrdinalReservationPlan } from '@/lib/services/nodeOrdinalService';
-import { MAX_SUBSCRIPTION_CONTENT, SubscriptionSchema, type Subscription, type SubscriptionTraffic } from '@/schemas';
+import { MAX_SUBSCRIPTION_CONTENT } from '@/schemas/base';
+import { SubscriptionSchema, type Subscription, type SubscriptionTraffic } from '@/schemas/subscription';
 
 /**
  * Subscription-specific, fail-first CAS.

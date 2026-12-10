@@ -12,13 +12,8 @@ import {
   preflightRuleSetChange,
   type ReferencingProfile,
 } from '@/lib/services/ruleSetGate';
-import {
-  ruleSetIssues,
-  type Rule,
-  type RuleSet,
-  type RuleSetCreate,
-  type RuleSetUpdate,
-} from '@/schemas';
+import { ruleSetIssues, type RuleSet, type RuleSetCreate, type RuleSetUpdate } from '@/schemas/ruleSet';
+import type { Rule } from '@/schemas/rule';
 
 export function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);

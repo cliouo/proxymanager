@@ -16,7 +16,7 @@
  */
 
 import type { Document } from 'yaml';
-import type { Rule } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
 
 /* ─── User-defined taxonomy ──────────────────────────────────────────── */
 

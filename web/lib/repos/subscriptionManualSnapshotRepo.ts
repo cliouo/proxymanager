@@ -1,12 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import {
-  MAX_SUBSCRIPTION_CONTENT,
-  SubscriptionManualSnapshotMetaSchema,
-  type Subscription,
-  type SubscriptionManualSnapshotMeta,
-} from '@/schemas';
+import { MAX_SUBSCRIPTION_CONTENT } from '@/schemas/base';
+import { SubscriptionManualSnapshotMetaSchema, type Subscription, type SubscriptionManualSnapshotMeta } from '@/schemas/subscription';
 
 export type ManualSnapshotIntegrityCode =
   | 'metadata-missing'

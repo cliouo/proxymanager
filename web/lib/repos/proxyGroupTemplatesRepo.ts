@@ -1,6 +1,6 @@
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { ProxyGroupTemplateSchema, type ProxyGroupTemplate } from '@/schemas';
+import { ProxyGroupTemplateSchema, type ProxyGroupTemplate } from '@/schemas/proxyGroup';
 
 function normalise(raw: unknown): ProxyGroupTemplate | null {
   const parsed = ProxyGroupTemplateSchema.safeParse(raw);

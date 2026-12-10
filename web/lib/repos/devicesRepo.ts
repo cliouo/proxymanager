@@ -1,7 +1,7 @@
 import { evalConfigMutation } from './auditedMutation';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { DeviceSchema, type Device } from '@/schemas';
+import { DeviceSchema, type Device } from '@/schemas/device';
 
 function normalise(raw: unknown): Device | null {
   const parsed = DeviceSchema.safeParse(raw);

@@ -6,7 +6,7 @@ import { getDashboardSummary } from '@/lib/repos/dashboardRepo';
 import { deriveSubToken } from '@/lib/auth';
 import { getSubscriptionFetchHealthMany } from '@/lib/repos/subscriptionFetchHealthRepo';
 import { projectSubscriptionAdminView } from '@/lib/services/subscriptionService';
-import { effectiveSubscriptionRefreshMode, SubscriptionSchema, type Subscription } from '@/schemas';
+import { effectiveSubscriptionRefreshMode, SubscriptionSchema, type Subscription } from '@/schemas/subscription';
 
 function weakEtagMatches(ifNoneMatch: string | null, etag: string): boolean {
   if (!ifNoneMatch) return false;

@@ -1,12 +1,7 @@
 import { isMap, isSeq, parseDocument, type Document, type YAMLSeq } from 'yaml';
 import { ConfigValidationError } from '@/lib/config/errors';
-import {
-  RuleCreateSchema,
-  ruleLine,
-  tailscaleServiceRouteKey,
-  type DeviceFeatures,
-  type TailscaleDeviceFeature,
-} from '@/schemas';
+import { RuleCreateSchema, ruleLine } from '@/schemas/rule';
+import { tailscaleServiceRouteKey, type DeviceFeatures, type TailscaleDeviceFeature } from '@/schemas/device';
 
 export const TAILNET_CIDR = '100.64.0.0/10';
 export const DEFAULT_TAILSCALE_GROUP_NAME = 'Tailscale';

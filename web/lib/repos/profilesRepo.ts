@@ -1,6 +1,6 @@
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { ProfileSchema, type Profile } from '@/schemas';
+import { ProfileSchema, type Profile } from '@/schemas/profile';
 
 function normalise(raw: unknown): Profile | null {
   const parsed = ProfileSchema.safeParse(raw);

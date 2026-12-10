@@ -21,12 +21,7 @@ import { ConfigValidationError } from '@/lib/config/errors';
 import { emitDeviceFeaturesYaml } from '@/lib/engine/deviceFeatures';
 import { parseBaseDocument } from '@/lib/engine/parser';
 import { validateFinalRenderedConfig } from '@/lib/engine/resolve';
-import {
-  DeviceFeaturesSchema,
-  MAX_BASE_PATCH_BYTES,
-  MAX_BASE_PATCH_DEPTH,
-  type DeviceFeatures,
-} from '@/schemas';
+import { DeviceFeaturesSchema, MAX_BASE_PATCH_BYTES, MAX_BASE_PATCH_DEPTH, type DeviceFeatures } from '@/schemas/device';
 
 /**
  * 由共享层管理的区块 —— 补丁里出现即拒。

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { BaseOrphan, BaseValidationResult } from '@/schemas';
+import type { BaseOrphan, BaseValidationResult } from '@/schemas/base';
 import { BaseParseError, type ParsedBase, parseBase } from '@/lib/engine/parser';
 import { validateBase } from '@/lib/engine/validator';
 import { referencedProviderNamesInBaseYaml } from '@/lib/engine/renderer';

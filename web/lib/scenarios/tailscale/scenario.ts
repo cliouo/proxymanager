@@ -36,7 +36,7 @@
  */
 
 import { isMap, isSeq, parseDocument, type Document, type YAMLMap, type YAMLSeq } from 'yaml';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getBase } from '@/lib/repos/baseRepo';
 import { invalidateResolvedSnapshot } from '@/lib/repos/resolvedRepo';
@@ -53,7 +53,8 @@ import {
   getProxyGroupByName,
   listProxyGroups,
 } from '@/lib/services/proxyGroupService';
-import { ProxyGroupCreateSchema, RuleCreateSchema, type ProxyGroup, type Rule } from '@/schemas';
+import { ProxyGroupCreateSchema, type ProxyGroup } from '@/schemas/proxyGroup';
+import { RuleCreateSchema, type Rule } from '@/schemas/rule';
 import type {
   AuditEventInput,
   InverseHandler,

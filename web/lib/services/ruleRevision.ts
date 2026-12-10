@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { ProblemDetailsError } from '@/lib/http/problem';
-import type { Rule } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
 
 export function assertRuleRevision(rule: Rule, expected?: number): void {
   if (expected !== undefined && (rule.revision ?? 0) !== expected) {

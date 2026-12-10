@@ -16,17 +16,9 @@ import { invalidateResolvedSnapshot } from '@/lib/repos/resolvedRepo';
 import { listCollections } from '@/lib/repos/collectionsRepo';
 import { listSubscriptions } from '@/lib/repos/subscriptionsRepo';
 import { createTaxonomyStore } from '@/lib/scenarios/_shared/GroupTaxonomy';
-import {
-  DEFAULT_PROFILE_NAME,
-  ProfileCreateSchema,
-  ProfileUpdateSchema,
-  type Profile,
-  type ProfileCreate,
-  type ProfileSource,
-  type ProfileUpdate,
-  type ProxyGroup,
-  type Rule,
-} from '@/schemas';
+import { DEFAULT_PROFILE_NAME, ProfileCreateSchema, ProfileUpdateSchema, type Profile, type ProfileCreate, type ProfileSource, type ProfileUpdate } from '@/schemas/profile';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);

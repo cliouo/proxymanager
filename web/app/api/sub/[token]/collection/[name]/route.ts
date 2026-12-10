@@ -3,20 +3,15 @@ import { ProblemDetailsError } from '@/lib/http/problem';
 import { guardSubToken } from '@/lib/http/subGuard';
 import { nodeExportResponse, parseNodeExportFormat } from '@/lib/http/providerResponse';
 import { exportCollectionNodes } from '@/lib/services/nodeExportService';
-import {
-  getCollection,
-  getCollectionByName,
-  getCollectionBySlug,
-} from '@/lib/services/collectionService';
-import { listSubscriptions } from '@/lib/services/subscriptionService';
+import { getCollection } from '@/lib/repos/collectionsRepo';
+import { findDistributionIdentity } from '@/lib/repos/distributionIdentityRepo';
+import { listSubscriptions } from '@/lib/repos/subscriptionsRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 60;
 
 type Ctx = RouteContext<'/api/sub/[token]/collection/[name]'>;
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /**
  * 聚合订阅的公开分发链接 —— 成员订阅(直接指定 + 标签匹配,启用的)合并、
@@ -31,17 +26,13 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
   const format = parseNodeExportFormat(request);
   const configVersion = await getConfigVersion();
 
-  const collection =
-    (await getCollectionBySlug(name)) ??
-    (UUID_RE.test(name) ? await getCollection(name) : null) ??
-    (await getCollectionByName(name));
+  const meta = await findDistributionIdentity('collection', name);
   await guardSubToken(
     request,
     token,
-    collection
-      ? { type: 'collection', id: collection.id, tokenVersion: collection.token_version }
-      : undefined,
+    meta ? { type: 'collection', id: meta.id, tokenVersion: meta.token_version } : undefined,
   );
+  const collection = meta ? await getCollection(meta.id) : null;
   if (!collection) {
     throw ProblemDetailsError.notFound(`Collection "${name}" not found.`);
   }
@@ -50,7 +41,12 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
   }
 
   const noCache = new URL(request.url).searchParams.get('noCache') === '1';
-  const subs = await listSubscriptions();
+  const neededIds = new Set(collection.subscription_ids);
+  const neededTags = new Set(collection.subscription_tags);
+  const subs =
+    neededIds.size === 0 && neededTags.size === 0
+      ? []
+      : await listSubscriptions({ ids: neededIds, tags: neededTags });
   const result = await exportCollectionNodes(collection, subs, {
     noCache,
     ordinalConfigVersion: configVersion,

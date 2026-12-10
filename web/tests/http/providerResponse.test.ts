@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { contentEtag } from '@/lib/http/etag';
 import { nodeExportResponse } from '@/lib/http/providerResponse';
 import { subscriptionTrafficFromNodes } from '@/lib/proxies/infoNodes';
 import { parseTrafficHeader } from '@/lib/services/subscriptionFetcher';
@@ -23,5 +24,51 @@ describe('Subscription-Userinfo export', () => {
   it('still forwards upstream counters that are explicitly zero', () => {
     expect(userinfo(parseTrafficHeader('upload=0; download=1; total=0; expire=0')))
       .toBe('upload=0; download=1; total=0; expire=0');
+  });
+});
+
+describe('nodeExportResponse lazy YAML serialization', () => {
+  it('never evaluates result.yaml when serving format=base64, while preserving output & ETag', async () => {
+    const yamlGetter = vi.fn(() => 'proxies:\n  - name: HK-1\n');
+    const result = {
+      get yaml() {
+        return yamlGetter();
+      },
+      proxies: [
+        {
+          name: 'HK-1',
+          type: 'ss',
+          server: '1.1.1.1',
+          port: 443,
+          cipher: 'aes-128-gcm',
+          password: 'secret',
+        },
+      ],
+      proxyCount: 1,
+      stale: false,
+      memberErrors: [],
+    };
+
+    const base64Res = nodeExportResponse(
+      new Request('https://pm.test/provider?format=base64'),
+      result,
+      'provider',
+      'base64',
+    );
+    expect(base64Res.status).toBe(200);
+    expect(yamlGetter).not.toHaveBeenCalled();
+    const base64Body = await base64Res.text();
+    expect(base64Res.headers.get('etag')).toBe(contentEtag(base64Body));
+    expect(base64Res.headers.get('x-proxy-count')).toBe('1');
+
+    const clashRes = nodeExportResponse(
+      new Request('https://pm.test/provider'),
+      result,
+      'provider',
+      'clash',
+    );
+    expect(clashRes.status).toBe(200);
+    expect(yamlGetter).toHaveBeenCalledTimes(1);
+    expect(await clashRes.text()).toBe('proxies:\n  - name: HK-1\n');
   });
 });

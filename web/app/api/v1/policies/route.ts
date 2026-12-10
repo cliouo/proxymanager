@@ -5,7 +5,7 @@ import { getBaseMeta } from '@/lib/repos/baseRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { resolveScopeProfile } from '@/lib/profileScope';
-import { frontPoolGroupNames } from '@/schemas';
+import { frontPoolGroupNames } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
 

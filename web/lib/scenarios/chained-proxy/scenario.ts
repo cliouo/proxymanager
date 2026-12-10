@@ -31,7 +31,7 @@
  * detection in the service refuses chains that would loop.
  */
 
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import {
   createProxyGroup,
@@ -42,7 +42,7 @@ import {
   listProxyGroups,
   patchProxyGroup,
 } from '@/lib/services/proxyGroupService';
-import type { ProxyGroup } from '@/schemas';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
 import type { AuditEventInput, InverseHandler, OpHandler, Scenario } from '../_shared/types';
 
 /* ─── Payload schemas ───────────────────────────────────────────────── */

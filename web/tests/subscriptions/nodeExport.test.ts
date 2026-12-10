@@ -684,4 +684,27 @@ describe('collection export with rename-template (provenance semantics)', () => 
     ]);
     expect(result.deduped ?? []).toEqual([]);
   });
+
+  it('defers YAML serialization until .yaml is accessed and memoizes the result', async () => {
+    const sub = makeSub({ id: '11111111-1111-4111-8111-111111111111', name: 'sub-a' });
+    fetchMock.mockResolvedValue({
+      proxies: [{ name: 'HK-1', type: 'ss', server: '1.1.1.1', port: 443, cipher: 'aes-128-gcm', password: 'pw' }],
+      proxyCount: 1,
+    });
+
+    const single = await exportSubscriptionNodes(sub);
+    expect(typeof Object.getOwnPropertyDescriptor(single, 'yaml')?.get).toBe('function');
+    expect(single.proxyCount).toBe(1);
+    const singleYaml = single.yaml;
+    expect(singleYaml).toContain('HK-1');
+    expect(single.yaml).toBe(singleYaml);
+
+    const col = makeCollection({ subscription_ids: [sub.id] });
+    const merged = await exportCollectionNodes(col, [sub]);
+    expect(typeof Object.getOwnPropertyDescriptor(merged, 'yaml')?.get).toBe('function');
+    expect(merged.proxyCount).toBe(1);
+    const mergedYaml = merged.yaml;
+    expect(mergedYaml).toContain('HK-1');
+    expect(merged.yaml).toBe(mergedYaml);
+  });
 });

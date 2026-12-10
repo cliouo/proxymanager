@@ -20,7 +20,7 @@ import { listProxyGroupTemplates } from '@/lib/repos/proxyGroupTemplatesRepo';
 import { listRules } from '@/lib/repos/rulesRepo';
 import { listRuleSets } from '@/lib/repos/ruleSetsRepo';
 import { listSubscriptions, type SubscriptionFilter } from '@/lib/repos/subscriptionsRepo';
-import type { Profile } from '@/schemas';
+import type { Profile } from '@/schemas/profile';
 
 /**
  * Non-enumerable handoff symbol so routes that already fetched the profile

@@ -22,7 +22,7 @@ import { assertRuleRevision, sameRuleState } from '@/lib/services/ruleRevision';
  * recorded state (including revision) and reject later writes with 409.
  */
 
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { preflightAndCommitProfileChanges } from '@/lib/services/profileConfigMutationService';
 import {
@@ -33,13 +33,7 @@ import {
   loadProviderNames,
   nowSeconds,
 } from '@/lib/services/rulesService';
-import {
-  assertMergedRuleRenderable,
-  RuleCreateSchema,
-  RulePatchSchema,
-  RuleReplaceSchema,
-  type Rule,
-} from '@/schemas';
+import { assertMergedRuleRenderable, RuleCreateSchema, RulePatchSchema, RuleReplaceSchema, type Rule } from '@/schemas/rule';
 import type {
   AuditEventInput,
   InverseHandler,

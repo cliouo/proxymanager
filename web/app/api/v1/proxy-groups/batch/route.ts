@@ -1,9 +1,9 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import { createProxyGroups } from '@/lib/services/proxyGroupService';
-import { ProxyGroupCreateSchema } from '@/schemas';
+import { ProxyGroupCreateSchema } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
 

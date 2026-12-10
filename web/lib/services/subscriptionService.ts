@@ -37,21 +37,9 @@ import {
   getFetchCache,
   type FetchCacheEntry,
 } from '@/lib/repos/fetchCacheRepo';
-import {
-  effectiveFetchFailurePolicy,
-  effectiveFetchIdentityRevision,
-  effectiveSubscriptionCustomHeaders,
-  effectiveSubscriptionRefreshMode,
-  MAX_SUBSCRIPTION_CONTENT,
-  subscriptionUserAgent,
-  type Profile,
-  type Subscription,
-  type SubscriptionAdminView,
-  type SubscriptionCreate,
-  type SubscriptionFetchHealth,
-  type SubscriptionManualUpdateOrigin,
-  type SubscriptionUpdate,
-} from '@/schemas';
+import { effectiveFetchFailurePolicy, effectiveFetchIdentityRevision, effectiveSubscriptionCustomHeaders, effectiveSubscriptionRefreshMode, subscriptionUserAgent, type Subscription, type SubscriptionAdminView, type SubscriptionCreate, type SubscriptionFetchHealth, type SubscriptionManualUpdateOrigin, type SubscriptionUpdate } from '@/schemas/subscription';
+import { MAX_SUBSCRIPTION_CONTENT } from '@/schemas/base';
+import type { Profile } from '@/schemas/profile';
 import {
   fetchSubscriptionForManualSnapshot,
   resolveSubscriptionContentRaw,

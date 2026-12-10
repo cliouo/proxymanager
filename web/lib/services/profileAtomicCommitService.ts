@@ -2,7 +2,9 @@ import { ClientSafeProblemDetailsError } from '@/lib/http/problem';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
 import type { BaseMeta } from '@/lib/repos/baseRepo';
-import type { AuditEvent, AuditTarget, ProxyGroup, Rule } from '@/schemas';
+import type { AuditEvent, AuditTarget } from '@/schemas/audit';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 export interface AtomicProfileConfigPlan {
   baseContent: string;

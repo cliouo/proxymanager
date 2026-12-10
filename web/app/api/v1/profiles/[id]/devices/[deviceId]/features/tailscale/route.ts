@@ -5,7 +5,7 @@ import {
   getDeviceTailscaleFeature,
   putDeviceTailscaleFeature,
 } from '@/lib/services/deviceService';
-import { TailscaleDeviceFeatureUpdateSchema } from '@/schemas';
+import { TailscaleDeviceFeatureUpdateSchema } from '@/schemas/device';
 
 export const dynamic = 'force-dynamic';
 

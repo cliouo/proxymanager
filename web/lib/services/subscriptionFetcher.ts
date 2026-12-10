@@ -44,17 +44,8 @@ import {
   SubscriptionContentValidationError,
   SubscriptionResolutionValidationError,
 } from '@/lib/services/subscriptionResolutionErrors';
-import {
-  MAX_SUBSCRIPTION_CONTENT,
-  SubscriptionTrafficSchema,
-  effectiveFetchFailurePolicy,
-  effectiveSubscriptionCustomHeaders,
-  effectiveSubscriptionRefreshMode,
-  subscriptionUserAgent,
-  type Subscription,
-  type SubscriptionFetchHealth,
-  type SubscriptionTraffic,
-} from '@/schemas';
+import { MAX_SUBSCRIPTION_CONTENT } from '@/schemas/base';
+import { SubscriptionTrafficSchema, effectiveFetchFailurePolicy, effectiveSubscriptionCustomHeaders, effectiveSubscriptionRefreshMode, subscriptionUserAgent, type Subscription, type SubscriptionFetchHealth, type SubscriptionTraffic } from '@/schemas/subscription';
 import {
   computeSubscriptionDefinitionFingerprint,
   recordSubscriptionFetchHealth,
