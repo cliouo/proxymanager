@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 
 /**
  * P3-17: cap request body sizes so an oversized payload fails as a clean 422

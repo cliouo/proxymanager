@@ -3,10 +3,11 @@
 import { useMemo, useState } from 'react';
 import { Button as UiButton } from '@ui-sdk/react/button';
 import { CloudDownload, Globe, HardDrive, Link2, Trash2 } from 'lucide-react';
-import { api } from '@/ui/data/api';
-import { refreshShared, useRuleSet } from '@/ui/data/hooks';
-import type { RuleSet, RuleSetListItem } from '@/ui/data/types';
-import { CodeEditor } from '@/ui/editor/code-editor';
+import { api, request } from '@/ui/data/api';
+import { keys, refreshShared, useRuleSet } from '@/ui/data/hooks';
+import { useQuery } from '@/ui/data/query';
+import type { Rule, RulePageMeta, RuleSet, RuleSetListItem } from '@/ui/data/types';
+import { LazyCodeEditor as CodeEditor } from '@/ui/editor/lazy-code-editor';
 import { cn } from '@/ui/lib/cn';
 import {
   Button,
@@ -123,6 +124,14 @@ export function RuleSetSheet({
   const editId = target?.kind === 'edit' ? target.id : null;
   const detail = useRuleSet(editId);
   const meta = sets.find((s) => s.id === editId);
+  const ruleSetRules = useQuery<{ data: Rule[]; meta: RulePageMeta }>(
+    editId && profileId ? keys.scoped(profileId, 'rules?type=RULE-SET&limit=500') : null,
+    () =>
+      request<{ data: Rule[]; meta: RulePageMeta }>('/rules', {
+        query: { profileId: profileId!, type: 'RULE-SET', limit: 500 },
+      }),
+    { staleTime: 30_000 },
+  );
   const initial = editId ? detail.data : undefined;
   const formKey = target ? (editId ? (initial ? `${initial.id}:${initial.updated_at}` : null) : 'create') : null;
 
@@ -146,8 +155,21 @@ export function RuleSetSheet({
   const policyOptions = usePolicyOptions(policies);
   const set = <K extends keyof Form>(key: K, value: Form[K]) => setForm((f) => ({ ...f, [key]: value }));
   const show = (key: keyof Form) => (touched ? errors[key] : undefined);
-  const use = meta ? usage.get(meta.name) : undefined;
-  const inUse = !!use && (use.active.length > 0 || use.disabled.length > 0 || use.inBase);
+  const baseUse = meta ? usage.get(meta.name) : undefined;
+  const use = useMemo<Usage | undefined>(() => {
+    if (!meta || !baseUse) return baseUse;
+    const matched = (ruleSetRules.data?.data ?? []).filter((r) => r.type === 'RULE-SET' && r.value === meta.name);
+    if (matched.length === 0) return baseUse;
+    const active = matched.filter((r) => r.enabled !== false);
+    const disabled = matched.filter((r) => r.enabled === false);
+    return {
+      ...baseUse,
+      active,
+      disabled,
+      injected: baseUse.inBase || active.length > 0,
+    };
+  }, [meta, baseUse, ruleSetRules.data]);
+  const inUse = !!use && (use.active.length > 0 || use.disabled.length > 0 || (use.summaryCount ?? 0) > 0 || use.inBase);
 
   const submit = async () => {
     setTouched(true);

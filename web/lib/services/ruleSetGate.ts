@@ -23,8 +23,15 @@ import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listProfiles } from '@/lib/repos/profilesRepo';
 import { listRules } from '@/lib/repos/rulesRepo';
 import { isTemplateProfile } from '@/lib/profiles/kind';
-import { preflightProfileConfig } from '@/lib/services/configPreflight';
+import {
+  preflightProfileConfig,
+  type SharedLibrarySnapshot,
+  type SubscriptionPreflightSnapshot,
+} from '@/lib/services/configPreflight';
 import type { Profile, Rule, RuleSet } from '@/schemas';
+
+const PREFLIGHT_CONCURRENCY = 4;
+const DISCOVERY_SNAPSHOT_ATTEMPTS = 3;
 
 /** 一份配置文件对某个规则集名字的引用情况。 */
 export interface ReferencingProfile {
@@ -64,12 +71,39 @@ export async function findReferencingProfiles(
   return out;
 }
 
+/**
+ * 在 config:version 括号内扫描引用者集合，消除「发现引用者 → preflight/commit」
+ * 之间的 TOCTOU 窗口：并发新增一条 RULE-SET 引用会递增版本号，导致括号重读或 412，
+ * 绝不会漏掉新消费者而留下悬空 `not found rule-set`。
+ */
+export async function findReferencingProfilesAtVersion(
+  names: readonly string[],
+): Promise<{ version: number; affected: ReferencingProfile[] }> {
+  const wanted = new Set(names);
+  if (wanted.size === 0) {
+    return { version: await getConfigVersion(), affected: [] };
+  }
+  for (let attempt = 0; attempt < DISCOVERY_SNAPSHOT_ATTEMPTS; attempt += 1) {
+    const before = await getConfigVersion();
+    const affected = await findReferencingProfiles(names);
+    const after = await getConfigVersion();
+    if (before === after) {
+      return { version: before, affected };
+    }
+  }
+  throw ProblemDetailsError.preconditionFailed(
+    '配置在查找规则集引用期间被其他写入修改,请刷新后重试。',
+  );
+}
+
 export interface RuleSetPreflightPlan {
+  /** 发现引用者时捕获的 config:version；所有预检与提交必须落在同一代。 */
+  expectedVersion?: number;
   /** 由**版本括号内**的当前库推导出候选库（meta 级即可 —— 渲染只读 meta 字段）。 */
   candidateSets: (currentSets: RuleSet[]) => RuleSet[];
   /** 重命名级联要改写的规则，按 profile 分组（id-keyed 写集，不是完整列表）。 */
   cascadeWrites?: ReadonlyMap<string, Rule[]>;
-  /** 要预检的配置文件。空数组 = 没有消费者，直接返回当前版本。 */
+  /** 要预检的配置文件。空数组 = 没有消费者，直接校验并返回当前版本。 */
   affected: readonly ReferencingProfile[];
 }
 
@@ -82,35 +116,67 @@ export interface RuleSetPreflightPlan {
  * 与「提交时的那一代」是同一个世界。括号外先读一份库再拿去当候选，会把并发写者刚落地
  * 的其它规则集变化排除在校验之外。
  *
- * 任意一份 profile 的版本与其它不一致，说明预检期间有并发写 —— 此时没有「同一代」
- * 可言，只能 412 让调用方重来，绝不能挑一个版本硬提交。
+ * 任意一份 profile 的版本与 expectedVersion 或其它 profile 不一致，说明发现/预检期间
+ * 有并发写 —— 此时没有「同一代」可言，只能 412 让调用方重来，绝不能挑一个版本硬提交。
  */
 export async function preflightRuleSetChange(plan: RuleSetPreflightPlan): Promise<number> {
   if (plan.affected.length === 0) {
-    // 没有任何配置文件引用它 → 这次改动不改变任何渲染产物。仍然要拿一个版本号来
-    // CAS 提交，保证「读到的库状态」与「写进去的库状态」之间没有别人插队。
-    return getConfigVersion();
+    // 没有任何配置文件引用它 → 这次改动不改变任何渲染产物。但仍须核对发现引用者时
+    // 的版本号未漂移，防止并发写入在发现与提交之间新增了指向该规则集的引用。
+    const currentVersion = await getConfigVersion();
+    if (plan.expectedVersion !== undefined && currentVersion !== plan.expectedVersion) {
+      throw ProblemDetailsError.preconditionFailed(
+        '配置在保存前校验期间被其他写入修改,请刷新后重试。',
+      );
+    }
+    return currentVersion;
   }
 
-  let version: number | null = null;
-  for (const { profile } of plan.affected) {
-    const writes = plan.cascadeWrites?.get(profile.id);
-    const byId = new Map((writes ?? []).map((r) => [r.id, r]));
-    const checked = await preflightProfileConfig(profile.id, (state) => ({
-      ruleSets: plan.candidateSets(state.ruleSets),
-      // 候选规则必须是该 profile 的**完整**列表（级联改写后），不是只有被改的那几条。
-      ...(byId.size > 0 ? { rules: state.rules.map((r) => byId.get(r.id) ?? r) } : {}),
-    })).catch((error: unknown) => {
-      // 点名是哪份配置文件被这次改动破坏了 —— 否则用户在规则集页收到一个
-      // 「配置校验失败」，完全不知道该去哪一份配置里查。
-      if (error instanceof Error && !(error instanceof ProblemDetailsError)) {
-        error.message = `配置文件「${profile.name}」会被这次规则集改动破坏：${error.message}`;
-      }
-      throw error;
-    });
+  const sharedLibraries: SharedLibrarySnapshot = new Map();
+  const subscriptionSnapshot: SubscriptionPreflightSnapshot = new Map();
+  const outcomes: Array<{ ok: true; configVersion: number } | { ok: false; error: unknown }> =
+    new Array(plan.affected.length);
+  let nextIndex = 0;
 
-    if (version === null) version = checked.configVersion;
-    else if (version !== checked.configVersion) {
+  async function worker(): Promise<void> {
+    while (true) {
+      const index = nextIndex;
+      nextIndex += 1;
+      if (index >= plan.affected.length) return;
+      const { profile } = plan.affected[index];
+      const writes = plan.cascadeWrites?.get(profile.id);
+      const byId = new Map((writes ?? []).map((r) => [r.id, r]));
+      try {
+        const checked = await preflightProfileConfig(
+          profile.id,
+          (state) => ({
+            ruleSets: plan.candidateSets(state.ruleSets),
+            // 候选规则必须是该 profile 的**完整**列表（级联改写后），不是只有被改的那几条。
+            ...(byId.size > 0 ? { rules: state.rules.map((r) => byId.get(r.id) ?? r) } : {}),
+          }),
+          { sharedLibraries, subscriptionSnapshot },
+        );
+        outcomes[index] = { ok: true, configVersion: checked.configVersion };
+      } catch (error: unknown) {
+        // 点名是哪份配置文件被这次改动破坏了 —— 否则用户在规则集页收到一个
+        // 「配置校验失败」，完全不知道该去哪一份配置里查。
+        if (error instanceof Error && !(error instanceof ProblemDetailsError)) {
+          error.message = `配置文件「${profile.name}」会被这次规则集改动破坏：${error.message}`;
+        }
+        outcomes[index] = { ok: false, error };
+      }
+    }
+  }
+
+  const workerCount = Math.min(PREFLIGHT_CONCURRENCY, plan.affected.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+  // Preserve deterministic first-error attribution in plan.affected order.
+  let version: number | null = plan.expectedVersion ?? null;
+  for (const outcome of outcomes) {
+    if (!outcome.ok) throw outcome.error;
+    if (version === null) version = outcome.configVersion;
+    else if (version !== outcome.configVersion) {
       throw ProblemDetailsError.preconditionFailed(
         '配置在保存前校验期间被其他写入修改,请刷新后重试。',
       );

@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 
 export const ProxySchema = z.object({
   id: z.uuid(),

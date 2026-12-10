@@ -50,11 +50,16 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
   const providerUrlBase = `${url.origin}/api/rule-providers/${token}`;
   // Rebuild before comparing ETags: a retained manifest can hide refreshed source content.
   // noCache only controls whether subscription fetch caches may be reused.
-  const { resolved, displayName, cache } = await renderProfileConfig(profile, {
+  const renderOpts = {
     expectedProfileId: record.id,
     providerUrlBase,
     noCache,
+  };
+  Object.defineProperty(renderOpts, Symbol.for('proxymanager.preloadedProfile'), {
+    value: record,
+    enumerable: false,
   });
+  const { resolved, displayName, cache } = await renderProfileConfig(profile, renderOpts);
 
   // The filename is what proxy clients display as the subscription name. When a
   // profile sets a custom display_name we use it VERBATIM — no `.yaml` suffix,

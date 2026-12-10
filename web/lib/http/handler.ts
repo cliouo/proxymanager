@@ -1,5 +1,5 @@
 import { timeRequest } from './timing';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { HandleSecretError } from '@/lib/proxies/handles';
 import {
   ConfigMissingError,

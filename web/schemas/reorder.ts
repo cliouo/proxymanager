@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 
 export const ProxyGroupReorderSchema = z.object({
   expectedVersion: z.number().int().nonnegative(),

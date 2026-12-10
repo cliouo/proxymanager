@@ -1,7 +1,9 @@
 'use client';
 
+import { useCallback, useMemo } from 'react';
 import { api, request, type Query } from './api';
-import { invalidate, useQuery, type QueryOptions } from './query';
+import { fetchGroupBook, fetchRuleBook, type GroupBook, type RuleBook } from './books';
+import { invalidate, useQuery, type QueryOptions, type QueryResult } from './query';
 import type {
   BaseData,
   ChainSummary,
@@ -51,18 +53,20 @@ const scope = (profileId: string) => ({ profileId });
 
 export function useProfiles() {
   return useQuery<Profile[]>(keys.profiles, () => api.get<Profile[]>('/profiles'), {
-    staleTime: 15_000,
+    staleTime: 60_000,
   });
 }
 
 export function useSetupStatus(enabled = true) {
-  return useQuery<SetupApiStatus>(enabled ? keys.setup : null, () =>
-    api.get<SetupApiStatus>('/setup/status'),
+  return useQuery<SetupApiStatus>(
+    enabled ? keys.setup : null,
+    () => api.get<SetupApiStatus>('/setup/status'),
+    { staleTime: 60_000 },
   );
 }
 
-export function useSources() {
-  return useDescribed(queries.sources());
+export function useSources(enabled = true) {
+  return useDescribed(enabled ? queries.sources() : null);
 }
 
 export function useSource(id: string | null) {
@@ -73,8 +77,8 @@ export function useSourceUsage(kind: 'subscription' | 'collection', id: string |
   return useDescribed(id ? queries.usage(kind, id) : null);
 }
 
-export function usePools() {
-  return useDescribed(queries.pools());
+export function usePools(enabled = true) {
+  return useDescribed(enabled ? queries.pools() : null);
 }
 
 export function usePool(id: string | null) {
@@ -117,87 +121,115 @@ export interface QueryDescriptor<T> {
   key: string;
   fetcher: () => Promise<T>;
   staleTime?: number;
+  conditional?: boolean;
 }
+
+export type { GroupBook, RuleBook };
+export { fetchGroupBook, fetchRuleBook };
+
+export const groupBookKey = (profileId: string) => keys.scoped(profileId, 'groups-book');
+export const ruleBookKey = (profileId: string) => keys.scoped(profileId, 'rule-book');
 
 export const queries = {
   sources: (): QueryDescriptor<SubscriptionAdminView[]> => ({
     key: keys.sources,
     fetcher: () => api.get<SubscriptionAdminView[]>('/subscriptions'),
+    staleTime: 30_000,
   }),
   pools: (): QueryDescriptor<Collection[]> => ({
     key: keys.pools,
     fetcher: () => api.get<Collection[]>('/collections'),
+    staleTime: 30_000,
   }),
   source: (id: string): QueryDescriptor<SubscriptionAdminView> => ({
     key: keys.source(id),
     fetcher: () => api.get<SubscriptionAdminView>(`/subscriptions/${id}`),
+    staleTime: 30_000,
   }),
   pool: (id: string): QueryDescriptor<Collection> => ({
     key: keys.pool(id),
     fetcher: () => api.get<Collection>(`/collections/${id}`),
+    staleTime: 30_000,
   }),
   usage: (kind: 'subscription' | 'collection', id: string): QueryDescriptor<SourceUsage> => ({
     key: kind === 'subscription' ? keys.sourceUsage(id) : keys.poolUsage(id),
     fetcher: () => api.get<SourceUsage>(`/${kind === 'subscription' ? 'subscriptions' : 'collections'}/${id}/usage`),
+    staleTime: 30_000,
   }),
   templates: (): QueryDescriptor<ProxyGroupTemplate[]> => ({
     key: keys.templates,
     fetcher: () => api.get<ProxyGroupTemplate[]>('/proxy-group-templates'),
+    staleTime: 60_000,
   }),
   dashboard: (pid: string): QueryDescriptor<DashboardData> => ({
     key: keys.scoped(pid, 'dashboard'),
     fetcher: () => api.get<DashboardData>('/dashboard', scope(pid)),
+    staleTime: 30_000,
   }),
   meta: (pid: string): QueryDescriptor<MetaData> => ({
     key: keys.scoped(pid, 'meta'),
     fetcher: () => api.get<MetaData>('/meta', scope(pid)),
+    staleTime: 60_000,
   }),
-  groups: (pid: string): QueryDescriptor<ProxyGroup[]> => ({
-    key: keys.scoped(pid, 'groups'),
-    fetcher: () => api.get<ProxyGroup[]>('/proxy-groups', scope(pid)),
+  groups: (pid: string): QueryDescriptor<GroupBook> => ({
+    key: groupBookKey(pid),
+    fetcher: () => fetchGroupBook(pid),
+    staleTime: 30_000,
   }),
   policies: (pid: string): QueryDescriptor<string[]> => ({
     key: keys.scoped(pid, 'policies'),
     fetcher: () => api.get<string[]>('/policies', scope(pid)),
+    staleTime: 60_000,
   }),
   anchors: (pid: string): QueryDescriptor<string[]> => ({
     key: keys.scoped(pid, 'anchors'),
     fetcher: () => api.get<string[]>('/anchors', scope(pid)),
+    staleTime: 60_000,
   }),
   ruleSummary: (pid: string): QueryDescriptor<RuleSummary> => ({
     key: keys.scoped(pid, 'rule-summary'),
     fetcher: () => api.get<RuleSummary>('/rules/summary', scope(pid)),
+    staleTime: 30_000,
   }),
-  allRules: (pid: string): QueryDescriptor<Rule[]> => ({
-    key: keys.scoped(pid, 'rules-all'),
-    fetcher: () => fetchAllRules(pid),
+  allRules: (pid: string): QueryDescriptor<RuleBook> => ({
+    key: ruleBookKey(pid),
+    fetcher: () => fetchRuleBook(pid),
+    staleTime: 30_000,
+    conditional: false,
   }),
   ruleSets: (pid: string): QueryDescriptor<RuleSetListItem[]> => ({
     key: keys.scoped(pid, 'rule-sets'),
     fetcher: () => api.get<RuleSetListItem[]>('/rule-sets', scope(pid)),
+    staleTime: 30_000,
   }),
   base: (pid: string): QueryDescriptor<BaseData> => ({
     key: keys.scoped(pid, 'base'),
     fetcher: () => api.get<BaseData>('/base', scope(pid)),
     staleTime: 60_000,
   }),
-  preview: (profile: Profile): QueryDescriptor<PreviewData> => ({
-    key: keys.scoped(profile.id, 'preview'),
-    fetcher: () => api.get<PreviewData>(`/preview/${encodeURIComponent(profile.name)}`, scope(profile.id)),
-    staleTime: 15_000,
+  preview: (profile: Profile, view: 'full' | 'meta' = 'full'): QueryDescriptor<PreviewData> => ({
+    key: keys.scoped(profile.id, view === 'meta' ? 'preview-meta' : 'preview'),
+    fetcher: () =>
+      api.get<PreviewData>(
+        `/preview/${encodeURIComponent(profile.name)}`,
+        view === 'meta' ? { ...scope(profile.id), view: 'meta' } : scope(profile.id),
+      ),
+    staleTime: 60_000,
   }),
   parsed: (pid: string): QueryDescriptor<ParsedConfig> => ({
     key: keys.scoped(pid, 'parsed'),
     fetcher: () => api.get<ParsedConfig>('/base/parsed', scope(pid)),
-    staleTime: 15_000,
+    staleTime: 60_000,
   }),
   devices: (pid: string): QueryDescriptor<PublicDevice[]> => ({
     key: keys.scoped(pid, 'devices'),
     fetcher: () => api.get<PublicDevice[]>(`/profiles/${pid}/devices`),
+    staleTime: 30_000,
   }),
   chains: (pid: string): QueryDescriptor<ChainSummary> => ({
     key: keys.scoped(pid, 'chains'),
     fetcher: () => api.get<ChainSummary>('/scenarios/chained-proxy', scope(pid)),
+    staleTime: 30_000,
   }),
 };
 
@@ -205,6 +237,7 @@ export const queries = {
 function useDescribed<T>(descriptor: QueryDescriptor<T> | null, options?: QueryOptions) {
   return useQuery<T>(descriptor?.key ?? null, descriptor?.fetcher ?? noFetch, {
     ...(descriptor?.staleTime !== undefined ? { staleTime: descriptor.staleTime } : {}),
+    ...(descriptor?.conditional !== undefined ? { conditional: descriptor.conditional } : {}),
     ...options,
   });
 }
@@ -219,8 +252,30 @@ export function useMeta(profileId: string | null) {
   return useDescribed(profileId ? queries.meta(profileId) : null);
 }
 
-export function useGroups(profileId: string | null) {
-  return useDescribed(profileId ? queries.groups(profileId) : null);
+export function useGroups(profileId: string | null): QueryResult<ProxyGroup[]> {
+  const book = useDescribed(profileId ? queries.groups(profileId) : null);
+  const refetch = useCallback(async () => (await book.refetch())?.groups, [book.refetch]);
+  const mutate = useCallback(
+    (updater: ProxyGroup[] | ((current: ProxyGroup[] | undefined) => ProxyGroup[])) => {
+      book.mutate((current) => ({
+        version: current?.version ?? 0,
+        groups:
+          typeof updater === 'function' ? updater(current?.groups) : updater,
+      }));
+    },
+    [book.mutate],
+  );
+  return useMemo(
+    () => ({
+      data: book.data?.groups,
+      error: book.error,
+      isLoading: book.isLoading,
+      isValidating: book.isValidating,
+      refetch,
+      mutate,
+    }),
+    [book.data, book.error, book.isLoading, book.isValidating, refetch, mutate],
+  );
 }
 
 export function usePolicies(profileId: string | null) {
@@ -258,21 +313,34 @@ export function useRules(profileId: string | null, query: RuleQuery) {
   );
 }
 
-/** Every rule of a profile (pages through the 500-row API limit). */
+/** Every rule of a profile (unified with fetchRuleBook; pages 2..P run in parallel). */
 export async function fetchAllRules(profileId: string): Promise<Rule[]> {
-  const all: Rule[] = [];
-  for (let offset = 0; offset < 20_000; offset += 500) {
-    const page = await request<{ data: Rule[]; meta: RulePageMeta }>('/rules', {
-      query: { profileId, limit: 500, offset },
-    });
-    all.push(...page.data);
-    if (all.length >= page.meta.total || page.data.length === 0) break;
-  }
-  return all;
+  return (await fetchRuleBook(profileId)).rules;
 }
 
-export function useAllRules(profileId: string | null) {
-  return useDescribed(profileId ? queries.allRules(profileId) : null);
+export function useAllRules(profileId: string | null): QueryResult<Rule[]> {
+  const book = useDescribed(profileId ? queries.allRules(profileId) : null);
+  const refetch = useCallback(async () => (await book.refetch())?.rules, [book.refetch]);
+  const mutate = useCallback(
+    (updater: Rule[] | ((current: Rule[] | undefined) => Rule[])) => {
+      book.mutate((current) => ({
+        version: current?.version ?? 0,
+        rules: typeof updater === 'function' ? updater(current?.rules) : updater,
+      }));
+    },
+    [book.mutate],
+  );
+  return useMemo(
+    () => ({
+      data: book.data?.rules,
+      error: book.error,
+      isLoading: book.isLoading,
+      isValidating: book.isValidating,
+      refetch,
+      mutate,
+    }),
+    [book.data, book.error, book.isLoading, book.isValidating, refetch, mutate],
+  );
 }
 
 export function useRuleSets(profileId: string | null) {
@@ -283,8 +351,9 @@ export function useBase(profileId: string | null) {
   return useDescribed(profileId ? queries.base(profileId) : null);
 }
 
-export function usePreview(profile: Profile | null, options?: QueryOptions) {
-  return useDescribed(profile ? queries.preview(profile) : null, options);
+export function usePreview(profile: Profile | null, options?: QueryOptions & { view?: 'full' | 'meta' }) {
+  const { view = 'full', ...queryOptions } = options ?? {};
+  return useDescribed(profile ? queries.preview(profile, view) : null, queryOptions);
 }
 
 export function useParsed(profileId: string | null) {

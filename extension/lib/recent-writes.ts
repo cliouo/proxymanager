@@ -43,8 +43,14 @@ export async function getRecentWrites(): Promise<RecentWrite[]> {
 }
 
 export async function pushRecentWrite(entry: RecentWrite): Promise<RecentWrite[]> {
+  return pushRecentWrites([entry]);
+}
+
+/** Persist a batch of recent writes in a single storage read-modify-write. */
+export async function pushRecentWrites(entries: RecentWrite[]): Promise<RecentWrite[]> {
+  if (entries.length === 0) return getRecentWrites();
   const list = await getRecentWrites();
-  const next = [entry, ...list].slice(0, MAX);
+  const next = [...entries.slice().reverse(), ...list].slice(0, MAX);
   await browser.storage.local.set({ [KEY]: next });
   return next;
 }

@@ -40,6 +40,8 @@ function typeOf(key: string): string {
   );
 }
 
+let hgetallCalls = 0;
+
 const redis = {
   call(command: string, ...args: unknown[]): unknown {
     const key = String(args[0] ?? '');
@@ -61,6 +63,7 @@ const redis = {
         return hashes.get(key)?.has(String(args[1])) ? 1 : 0;
       case 'HGETALL':
         if (!['hash', 'none'].includes(typeOf(key))) throw luaRuntimeError('WRONGTYPE hash');
+        hgetallCalls += 1;
         return [...(hashes.get(key) ?? new Map())].flatMap(([field, value]) => [field, value]);
       case 'HLEN':
         if (!['hash', 'none'].includes(typeOf(key))) throw luaRuntimeError('WRONGTYPE hash');
@@ -325,6 +328,7 @@ beforeEach(() => {
   hashes.clear();
   zsets.clear();
   types.clear();
+  hgetallCalls = 0;
   values.set('version', '7');
 });
 
@@ -1096,5 +1100,40 @@ describe('ordinal serving scripts execute the current KEYS/ARGV contract', () =>
       runLua51(CLEAR_ORDINALS_LUA, { KEYS: ['ordinals', 'ordinal-generation'], ARGV: [] }, redis),
     ).toEqual([2, 'generation-overflow']);
     expect(snapshot()).toBe(before);
+  });
+
+  it('skips HGETALL node-ordinals across all 3 CAS scripts when sourceCount == 0 while keeping HLEN CAS', () => {
+    hash('ordinals').set('existing:fp-1', '1');
+    hash('ordinals').set('existing:fp-2', '2');
+    const emptyPlan = plan({ expectedGlobalSize: 2, sources: [] });
+
+    hgetallCalls = 0;
+    expect(runGeneric(emptyPlan)).toEqual([1, '8']);
+    expect(hgetallCalls).toBe(0);
+
+    values.set('version', '7');
+    hgetallCalls = 0;
+    expect(runSubscription(emptyPlan)).toEqual([1, '8']);
+    expect(hgetallCalls).toBe(0);
+
+    values.set('version', '7');
+    hash('profiles').set(
+      PROFILE_ID,
+      JSON.stringify({ id: PROFILE_ID, source: { type: 'subscription', id: RECORD_ID } }),
+    );
+    hgetallCalls = 0;
+    expect(runNaming(emptyPlan)).toEqual([1, '8']);
+    expect(hgetallCalls).toBe(0);
+
+    // HLEN drift still fails closed with zero HGETALL scan.
+    values.set('version', '7');
+    hashes.delete('audit-by-id');
+    zsets.delete('audit-events');
+    hash('ordinals').set('existing:fp-3', '3');
+    hgetallCalls = 0;
+    expect(runGeneric(emptyPlan)).toEqual([0, 'ordinal-size-mismatch']);
+    expect(runSubscription(emptyPlan)).toEqual([0, 'ordinal-size-mismatch']);
+    expect(runNaming(emptyPlan)).toEqual([0, 'ordinal-size-mismatch']);
+    expect(hgetallCalls).toBe(0);
   });
 });

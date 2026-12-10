@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 
 /**
  * pass-8 blocker 1: the SINGLE external `src-` alias contract.

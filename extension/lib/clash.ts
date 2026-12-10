@@ -1,5 +1,8 @@
 import type { Settings } from './settings';
 
+const CLASH_DEFAULT_TIMEOUT_MS = 8_000;
+const CLASH_DELAY_TIMEOUT_BUFFER_MS = 2_000;
+
 export class ClashError extends Error {
   constructor(
     message: string,
@@ -17,10 +20,18 @@ function ensureClash(settings: Settings): { url: string; secret: string } {
   return { url: settings.clashUrl.replace(/\/+$/, ''), secret: settings.clashSecret };
 }
 
+function isAbortOrTimeout(err: unknown): boolean {
+  return (
+    err instanceof Error &&
+    (err.name === 'AbortError' || err.name === 'TimeoutError')
+  );
+}
+
 async function call<T>(
   settings: Settings,
   path: string,
   init?: RequestInit,
+  timeoutMs = CLASH_DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
   const { url, secret } = ensureClash(settings);
   const headers: Record<string, string> = {
@@ -28,7 +39,23 @@ async function call<T>(
   };
   if (secret) headers.Authorization = `Bearer ${secret}`;
   if (init?.body && !('Content-Type' in headers)) headers['Content-Type'] = 'application/json';
-  const res = await fetch(`${url}${path}`, { ...init, headers });
+
+  const signal =
+    init?.signal ??
+    (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined);
+
+  let res: Response;
+  try {
+    res = await fetch(`${url}${path}`, { ...init, headers, signal });
+  } catch (err) {
+    if (isAbortOrTimeout(err)) {
+      throw new ClashError(`Clash request timed out after ${timeoutMs}ms`, 408);
+    }
+    throw err;
+  }
+
   const text = await res.text();
   let body: unknown = undefined;
   if (text) {
@@ -72,7 +99,7 @@ export async function clashProxies(
  * Tests the latency of a Clash proxy or proxy-group against the given URL.
  * For selectors / url-tests, Clash returns the latency of the currently
  * selected (or fastest) member. Returns null if Clash reports the proxy as
- * unreachable (4xx) — the caller treats null as "infinity" for sorting.
+ * unreachable (4xx) or times out — the caller treats null as "infinity" for sorting.
  */
 export async function clashDelay(
   settings: Settings,
@@ -86,7 +113,13 @@ export async function clashDelay(
       url: testUrl,
       timeout: String(timeoutMs),
     });
-    const res = await call<{ delay: number }>(settings, `/proxies/${encoded}/delay?${params}`);
+    const clientTimeoutMs = Math.max(1_000, timeoutMs) + CLASH_DELAY_TIMEOUT_BUFFER_MS;
+    const res = await call<{ delay: number }>(
+      settings,
+      `/proxies/${encoded}/delay?${params}`,
+      undefined,
+      clientTimeoutMs,
+    );
     return res.delay;
   } catch (err) {
     if (err instanceof ClashError && err.status === 408) return null;

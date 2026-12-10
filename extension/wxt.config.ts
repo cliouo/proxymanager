@@ -14,6 +14,8 @@ export default defineConfig({
       'storage',
       'tabs',
       'webRequest',
+      'webNavigation',
+      'scripting',
       'declarativeNetRequestWithHostAccess',
     ],
     // `<all_urls>` is needed both for the webRequest listener that collects

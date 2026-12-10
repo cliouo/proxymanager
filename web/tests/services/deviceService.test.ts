@@ -1144,4 +1144,45 @@ describe('deviceService Tailscale instance identity', () => {
     expect(statusOf(error)).toBe(409);
     expect((error as Error).message).toContain('laptop');
   });
+
+  it('runs crossProfileWarnings in parallel and post-commit (never before CAS fails)', async () => {
+    const current = device({ name: 'server' });
+    setBracketSnapshot([current]);
+    mocks.listProfiles.mockResolvedValue([
+      { id: PROFILE_ID, name: 'home', kind: 'normal', source: { type: 'none' }, updated_at: 1 },
+      { id: 'p-2', name: 'lab-a', kind: 'normal', source: { type: 'none' }, updated_at: 1 },
+      { id: 'p-3', name: 'lab-b', kind: 'normal', source: { type: 'none' }, updated_at: 1 },
+    ]);
+
+    // When CAS fails (412), crossProfileWarnings must NEVER run.
+    mocks.commitDeviceChanges.mockResolvedValueOnce({ ok: false, currentVersion: 99 });
+    await expect(
+      putDeviceTailscaleFeature(PROFILE_ID, current.id, { hostname: 'server-ts' }),
+    ).rejects.toMatchObject({ problem: { status: 412 } });
+    expect(mocks.listProfiles).not.toHaveBeenCalled();
+
+    // When CAS succeeds, listDevices for sibling profiles runs concurrently via Promise.all.
+    let inFlight = 0;
+    let maxInFlight = 0;
+    mocks.listDevices.mockImplementation(async () => {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      await new Promise((r) => setTimeout(r, 15));
+      inFlight -= 1;
+      return [];
+    });
+    const res = await putDeviceTailscaleFeature(PROFILE_ID, current.id, { hostname: 'server-ts' });
+    expect(res.warnings).toEqual([]);
+    expect(maxInFlight).toBe(2);
+  });
+
+  it('listDeviceTailscaleInstances reads directly without entering auditedMutation', async () => {
+    const current = device({
+      features: { tailscaleInstances: [serviceFeature()] },
+    });
+    mocks.getDevice.mockResolvedValue(current);
+    const result = await listDeviceTailscaleInstances(PROFILE_ID, current.id);
+    expect(result.instances).toHaveLength(1);
+    expect(mocks.commitDeviceChanges).not.toHaveBeenCalled();
+  });
 });

@@ -1,4 +1,4 @@
-import type { Rule, RuleSet, RuleSetListItem } from '@/ui/data/types';
+import type { Rule, RuleSet, RuleSetListItem, RuleSummary } from '@/ui/data/types';
 
 export type Source = 'local' | 'remote';
 export type Format = 'yaml' | 'text' | 'mrs';
@@ -49,6 +49,8 @@ export function hostOf(url: string | undefined): string {
 export interface Usage {
   active: Rule[];
   disabled: Rule[];
+  /** Aggregate RULE-SET reference count when loaded via `/rules/summary` without fetching every rule. */
+  summaryCount?: number;
   inBase: boolean;
   /** Written into the active profile's final config. */
   injected: boolean;
@@ -72,10 +74,30 @@ export function usageMap(sets: RuleSetListItem[], rules: Rule[] | undefined): Ma
   return map;
 }
 
+export function usageMapFromSummary(
+  sets: RuleSetListItem[],
+  summary: RuleSummary | undefined,
+): Map<string, Usage> {
+  const map = new Map<string, Usage>();
+  const counts = summary?.ruleSets ?? {};
+  for (const set of sets) {
+    const count = counts[set.name] ?? 0;
+    map.set(set.name, {
+      active: [],
+      disabled: [],
+      summaryCount: count,
+      inBase: set.referenced_in_base,
+      injected: set.referenced_in_base || count > 0,
+    });
+  }
+  return map;
+}
+
 export function usageText(usage: Usage | undefined): string {
   if (!usage) return '…';
   const parts: string[] = [];
-  if (usage.active.length) parts.push(`${usage.active.length} 条规则`);
+  const activeCount = usage.active.length || (usage.summaryCount ?? 0);
+  if (activeCount) parts.push(`${activeCount} 条规则`);
   if (usage.inBase) parts.push('基础配置引用');
   if (!parts.length && usage.disabled.length) parts.push(`仅 ${usage.disabled.length} 条停用的规则`);
   return parts.length ? parts.join(' · ') : '未使用';

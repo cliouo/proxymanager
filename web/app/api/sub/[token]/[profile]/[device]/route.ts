@@ -86,14 +86,19 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     );
   }
 
+  const renderOpts = {
+    expectedProfileId: record.id,
+    providerUrlBase: `${url.origin}/api/rule-providers/${token}`,
+    noCache,
+  };
+  Object.defineProperty(renderOpts, Symbol.for('proxymanager.preloadedProfile'), {
+    value: record,
+    enumerable: false,
+  });
   const { resolved, displayName, deviceDisplayName, cache } = await renderDeviceConfig(
     profile,
     device,
-    {
-      expectedProfileId: record.id,
-      providerUrlBase: `${url.origin}/api/rule-providers/${token}`,
-      noCache,
-    },
+    renderOpts,
   );
   const content =
     materialize === 'proxy-groups'

@@ -29,7 +29,9 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     recordFetchHealth: false,
   });
 
-  const contentOnly = new URL(request.url).searchParams.get('view') === 'content';
+  const view = new URL(request.url).searchParams.get('view');
+  const contentOnly = view === 'content';
+  const metaOnly = view === 'meta';
   const nodeTypes = contentOnly
     ? undefined
     : Object.fromEntries(extractStructured(resolved.content).proxies.map((proxy) => [proxy.name, proxy.type]));
@@ -37,7 +39,7 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     {
       data: {
         rendered_at: renderedAt,
-        content: resolved.content,
+        ...(!metaOnly ? { content: resolved.content } : {}),
         build_id: resolved.buildId,
         anchors_applied: resolved.anchorsApplied,
         unmatched_anchors: resolved.unmatchedAnchors,

@@ -1,7 +1,14 @@
 import { mergePolicyUniverse } from '@/lib/engine/parser';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
-import { getBase, setBase, type BaseMeta, type SetBasePrecondition } from '@/lib/repos/baseRepo';
+import {
+  getBase,
+  getBaseMeta,
+  setBase,
+  type BaseMeta,
+  type SetBasePrecondition,
+} from '@/lib/repos/baseRepo';
+import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import { computeEtag, parseAndValidate } from '@/lib/services/baseService';
@@ -10,9 +17,32 @@ import { BaseUpdateRequestSchema } from '@/schemas';
 
 export const dynamic = 'force-dynamic';
 
+function weakEtagMatches(ifNoneMatch: string | null, etag: string): boolean {
+  if (!ifNoneMatch) return false;
+  const target = etag.replace(/^W\//, '');
+  return ifNoneMatch.split(',').some((part) => part.trim().replace(/^W\//, '') === target);
+}
+
 export const GET = withProblemDetails(async (request: Request) => {
   const { id: profileId } = await resolveScopeProfile(request);
-  const [base, groups] = await Promise.all([getBase(profileId), listProxyGroups(profileId)]);
+  const ifNoneMatch = request.headers.get('if-none-match');
+  if (ifNoneMatch) {
+    const [meta, version] = await Promise.all([getBaseMeta(profileId), getConfigVersion()]);
+    if (meta) {
+      const etag = `W/"${meta.etag}-v${version}"`;
+      if (weakEtagMatches(ifNoneMatch, etag)) {
+        return new Response(null, {
+          status: 304,
+          headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
+        });
+      }
+    }
+  }
+  const [base, groups, version] = await Promise.all([
+    getBase(profileId),
+    listProxyGroups(profileId),
+    getConfigVersion(),
+  ]);
   if (!base) {
     throw ProblemDetailsError.notFound('Base config has not been initialized yet.');
   }
@@ -33,8 +63,8 @@ export const GET = withProblemDetails(async (request: Request) => {
     },
     {
       headers: {
-        ETag: `"${base.etag}"`,
-        'Cache-Control': 'no-store',
+        ETag: `W/"${base.etag}-v${version}"`,
+        'Cache-Control': 'private, no-cache',
       },
     },
   );
@@ -48,7 +78,12 @@ export const PUT = withProblemDetails(async (request: Request) => {
   const { content } = BaseUpdateRequestSchema.parse(rawBody);
 
   const ifMatch = request.headers.get('if-match');
-  const expectedEtag = ifMatch ? ifMatch.replace(/^W\//, '').replace(/^"|"$/g, '') : null;
+  const expectedEtag = ifMatch
+    ? ifMatch
+        .replace(/^W\//, '')
+        .replace(/^"|"$/g, '')
+        .replace(/-v\d+$/, '')
+    : null;
 
   const { parsedBase, validation } = await parseAndValidate(profileId, content);
   if (!validation.valid) {

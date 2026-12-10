@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { LINE_TAGS } from '@/lib/proxies/naming';
 import { regionByCode } from '@/lib/proxies/regions';
 import { containsSensitivePattern } from '@/lib/proxies/namingSanitize';

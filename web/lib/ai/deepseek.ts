@@ -24,6 +24,7 @@ const BASE_URL = process.env.DEEPSEEK_BASE_URL ?? 'https://api.deepseek.com';
 const MODEL = process.env.DEEPSEEK_MODEL ?? 'deepseek-v4-pro';
 const THINKING_ENABLED = (process.env.DEEPSEEK_THINKING ?? 'enabled') !== 'disabled';
 const REASONING_EFFORT = process.env.DEEPSEEK_REASONING_EFFORT ?? 'high';
+const DEFAULT_DEEPSEEK_TIMEOUT_MS = 25_000;
 
 export interface ToolCall {
   id: string;
@@ -118,7 +119,7 @@ export async function deepseekChat(
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify(body),
-    signal,
+    signal: signal ?? AbortSignal.timeout(DEFAULT_DEEPSEEK_TIMEOUT_MS),
   });
 
   if (!res.ok) {

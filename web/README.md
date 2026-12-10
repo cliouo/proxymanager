@@ -77,6 +77,12 @@ Then add Upstash Redis via the Vercel dashboard:
 3. Choose a region close to where Clash clients pull from
 4. Vercel auto-injects `KV_REST_API_URL` and `KV_REST_API_TOKEN` into the project envs
 
+### Deployment performance tips
+
+- **Co-locate Vercel Functions with Upstash Redis (highest impact):** In Vercel **Settings → Functions → Function Region**, pin your serverless region to the **same region** as your Upstash Redis database. For Asia-Pacific deployments, pair **Vercel `hnd1` + Upstash `ap-northeast-1` (Tokyo)** or **Vercel `sin1` + Upstash `ap-southeast-1` (Singapore)**. Strongly avoid cross-ocean splits (e.g., Vercel `hkg1`/`hnd1` talking to US-East Upstash), which add 150–250 ms per Redis round-trip across multi-read requests.
+- **Vercel Hobby vs. Pro regions:** Vercel **Hobby** supports a single function region; **Pro** supports up to 5 regions. Keep function regions aligned with your Upstash primary/read-replica placement rather than adding distant regions.
+- **Keep Fluid Compute enabled:** Leave **Fluid Compute** enabled under **Settings → Functions** to retain the 300 s default execution ceiling (preventing 504s during slow upstream subscription fetches or preflights) and maximize warm-isolate concurrency and in-memory cache reuse.
+
 Then add the three app secrets — either via dashboard (Settings → Environment Variables) or CLI:
 
 ```bash

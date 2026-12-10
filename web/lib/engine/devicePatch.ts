@@ -16,7 +16,7 @@
  * 这两个都是既有校验入口，本文件不新写任何配置规则。
  */
 
-import { parseDocument, stringify } from 'yaml';
+import { isNode, parseDocument, stringify } from 'yaml';
 import { ConfigValidationError } from '@/lib/config/errors';
 import { emitDeviceFeaturesYaml } from '@/lib/engine/deviceFeatures';
 import { parseBaseDocument } from '@/lib/engine/parser';
@@ -251,8 +251,12 @@ export function assertValidDevicePatch(
  * 合并语义仍是 {@link applyDevicePatch} 那一套 —— 顶层每个键各自算出合并后的值，
  * 再写回文档；`null` 直接删键。
  */
-export function renderDevicePatchedYaml(sharedYaml: string, patch: PatchObject): string {
-  const doc = parseDocument(sharedYaml);
+export function renderDevicePatchedYaml(
+  sharedYaml: string,
+  patch: PatchObject,
+  preParsedSharedDoc?: ReturnType<typeof parseDocument>,
+): string {
+  const doc = preParsedSharedDoc ? preParsedSharedDoc.clone() : parseDocument(sharedYaml);
   if (doc.errors.length > 0) {
     throw patchIssue(
       'device_patch_shared_unparsable',
@@ -267,7 +271,8 @@ export function renderDevicePatchedYaml(sharedYaml: string, patch: PatchObject):
       continue;
     }
     if (isPlainObject(value)) {
-      const current = doc.toJS()?.[key];
+      const existingNode = doc.get(key, true);
+      const current = isNode(existingNode) ? existingNode.toJS(doc) : existingNode;
       doc.set(key, applyDevicePatch(isPlainObject(current) ? current : {}, value));
       continue;
     }
@@ -307,21 +312,28 @@ export function redactRenderedYaml(content: string): string {
  *
  * preflight 与设备渲染都调它，所以「设备产物合法」在整个系统里只有一个定义。
  */
+export interface BuildDeviceConfigOptions {
+  /** Pre-parsed shared YAML Document cloned per device to avoid repeated parsing. */
+  sharedDoc?: ReturnType<typeof parseDocument>;
+}
+
 export function buildDeviceConfig(
   sharedYaml: string,
   patch: unknown,
   deviceLabel: string,
   features: DeviceFeatures = DeviceFeaturesSchema.parse({}),
+  options?: BuildDeviceConfigOptions,
 ): string {
   assertValidDevicePatch(patch, deviceLabel);
-  const patched = renderDevicePatchedYaml(sharedYaml, patch);
+  const patched = renderDevicePatchedYaml(sharedYaml, patch, options?.sharedDoc);
   const withFeatures = emitDeviceFeaturesYaml(patched, features, deviceLabel);
 
   // parseBaseDocument 抛的 BaseParseError 本身就是 ConfigValidationError，但它的
   // 措辞是「base 怎么了」—— 设备场景要点名是哪台设备，否则用户在共享层保存被拦时
   // 完全不知道该去改哪台设备的补丁。
+  let parsedDoc: ReturnType<typeof parseBaseDocument>;
   try {
-    parseBaseDocument(withFeatures);
+    parsedDoc = parseBaseDocument(withFeatures);
   } catch (error) {
     throw patchIssue(
       error instanceof ConfigValidationError ? error.issue.code : 'device_patch_structure_invalid',
@@ -333,7 +345,7 @@ export function buildDeviceConfig(
   }
 
   try {
-    validateFinalRenderedConfig(withFeatures);
+    validateFinalRenderedConfig(withFeatures, parsedDoc);
   } catch (error) {
     throw patchIssue(
       'device_patch_final_invalid',

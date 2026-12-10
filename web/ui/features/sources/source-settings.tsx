@@ -5,7 +5,7 @@ import { useRouter } from 'next/navigation';
 import { Trash2, TriangleAlert } from 'lucide-react';
 import { refreshShared, useSources } from '@/ui/data/hooks';
 import type { SubscriptionUpdate } from '@/ui/data/types';
-import { CodeEditor } from '@/ui/editor/code-editor';
+import { LazyCodeEditor as CodeEditor } from '@/ui/editor/lazy-code-editor';
 import { Button, Card, Field, Input, notify, Switch, TagInput } from '@/ui/primitives';
 import { useHotkey } from '@/ui/shell/hotkeys';
 import { SaveBar } from '@/ui/shell/page';

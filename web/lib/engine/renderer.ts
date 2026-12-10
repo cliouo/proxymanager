@@ -37,6 +37,12 @@ export interface RenderOptions {
    */
   providerUrlBase?: string;
   providerUrl?: (provider: RuleSet) => string;
+  /**
+   * Pre-extracted base YAML rule-set references (e.g. from an already-parsed
+   * YAML Document AST in resolveConfig), avoiding a full re-parse of the
+   * expanded config text inside renderBase.
+   */
+  baseRuleSetRefs?: ReadonlySet<string>;
 }
 
 const ANCHOR_LINE_PATTERN = /^([ \t]*)#\s*===\s*ANCHOR:\s*([\w-]+)\s*===\s*$/gm;
@@ -296,7 +302,8 @@ export function renderBase(
   // RULE-SET rules and any `rule-set:` reference baked into the base body (e.g.
   // DNS nameserver-policy keys), or mihomo aborts with `not found rule-set: …`.
   const refs = referencedProviderNames(active);
-  for (const name of referencedProviderNamesInBaseYaml(baseContent)) refs.add(name);
+  const baseRefs = opts.baseRuleSetRefs ?? referencedProviderNamesInBaseYaml(baseContent);
+  for (const name of baseRefs) refs.add(name);
   const { block, applied } = renderRuleProviders(
     opts.providers ?? [],
     refs,

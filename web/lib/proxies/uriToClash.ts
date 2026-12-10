@@ -98,6 +98,17 @@ export function tryBase64Decode(s: string): string | null {
   return decoded;
 }
 
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function standardBase64DigitValue(code: number): number {
+  if (code >= 65 && code <= 90) return code - 65; // A-Z
+  if (code >= 97 && code <= 122) return code - 71; // a-z
+  if (code >= 48 && code <= 57) return code + 4; // 0-9
+  if (code === 43) return 62; // +
+  if (code === 47) return 63; // /
+  return -1;
+}
+
 function decodeCanonicalBase64Utf8(value: string, allowWhitespace: boolean): string | null {
   if (!allowWhitespace && /\s/.test(value)) return null;
   const compact = allowWhitespace ? value.replace(/\s+/g, '') : value;
@@ -113,11 +124,17 @@ function decodeCanonicalBase64Utf8(value: string, allowWhitespace: boolean): str
   if (/[+/]/.test(unpadded) && /[-_]/.test(unpadded)) return null;
 
   const standard = unpadded.replace(/-/g, '+').replace(/_/g, '/');
+  // Canonical RFC 4648 base64 requires all unused trailing bits in the final
+  // quantum to be zero (4 bits for remainder 2, 2 bits for remainder 3).
+  if (remainder === 2 || remainder === 3) {
+    const lastVal = standardBase64DigitValue(standard.charCodeAt(standard.length - 1));
+    const trailingMask = remainder === 2 ? 0x0f : 0x03;
+    if (lastVal < 0 || (lastVal & trailingMask) !== 0) return null;
+  }
   const padded = standard + '='.repeat(requiredPadding);
   try {
     const bytes = Buffer.from(padded, 'base64');
-    if (bytes.toString('base64').replace(/=+$/, '') !== standard) return null;
-    return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    return UTF8_FATAL_DECODER.decode(bytes);
   } catch {
     return null;
   }

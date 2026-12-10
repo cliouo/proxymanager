@@ -3,7 +3,7 @@
 import { useMemo, useState } from 'react';
 import { Dices, Eye, EyeOff, MoreHorizontal, Plus, Undo2 } from 'lucide-react';
 import { Button as UiButton } from '@ui-sdk/react/button';
-import { CodeEditor } from '@/ui/editor/code-editor';
+import { LazyCodeEditor as CodeEditor } from '@/ui/editor/lazy-code-editor';
 import { cn } from '@/ui/lib/cn';
 import {
   Badge,

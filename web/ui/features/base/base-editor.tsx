@@ -75,7 +75,6 @@ export function BaseEditor() {
   const base = useBase(profileId);
   const groups = useGroups(profileId);
   const summary = useRuleSummary(profileId);
-  const rules = useAllRules(profileId);
 
   const notFound = base.error instanceof ApiError && base.error.status === 404;
   const saved = base.data;
@@ -112,25 +111,37 @@ export function BaseEditor() {
   const ready = !!saved || (notFound && draft !== null);
   const stale = dirty && !!saved && !!draftBase && saved.etag !== draftBase;
 
-  const validation = useBaseValidation(profileId, content, ready);
+  const validation = useBaseValidation(profileId, content, ready, saved);
   const markers = useMemo(() => scanMarkers(content), [content]);
+  // Orphans for the current text: live verdict, else the last 422 from saving this exact text.
+  const verdict = validation.result ?? (validation.status === 'checking' ? validation.lastResult : undefined);
+  const rawOrphans = useMemo(
+    () =>
+      verdict && !verdict.valid
+        ? verdict.orphans
+        : saveOrphans && saveOrphans.content === content
+          ? saveOrphans.orphans
+          : [],
+    [verdict, saveOrphans, content],
+  );
+  // Only download all rules lazily when validation actually reports managed-rule orphans.
+  const needsRuleDetails = useMemo(
+    () =>
+      rawOrphans.some(
+        (o) =>
+          !/^rules:line \d+$/.test(o.rule_id) &&
+          o.rule_id !== 'rule-providers:marker' &&
+          !/^rule-providers:/.test(o.rule_id),
+      ),
+    [rawOrphans],
+  );
+  const rules = useAllRules(needsRuleDetails ? profileId : null);
   const rulesById = useMemo(() => new Map((rules.data ?? []).map((r) => [r.id, r])), [rules.data]);
   const managedGroups = useMemo(
     () => (groups.data ?? []).slice().sort((a, b) => a.rank - b.rank).map((g) => g.name),
     [groups.data],
   );
-
-  // Orphans for the current text: live verdict, else the last 422 from saving this exact text.
-  const verdict = validation.result ?? (validation.status === 'checking' ? validation.lastResult : undefined);
-  const orphanGroups = useMemo(() => {
-    const list =
-      verdict && !verdict.valid
-        ? verdict.orphans
-        : saveOrphans && saveOrphans.content === content
-          ? saveOrphans.orphans
-          : [];
-    return groupOrphans(list, rulesById);
-  }, [verdict, saveOrphans, content, rulesById]);
+  const orphanGroups = useMemo(() => groupOrphans(rawOrphans, rulesById), [rawOrphans, rulesById]);
   const missingGroupsMarker = markers.some((m) => m.kind === 'proxy-groups') ? 0 : managedGroups.length;
   const policies = verdict?.policies ?? saved?.policies ?? [];
 

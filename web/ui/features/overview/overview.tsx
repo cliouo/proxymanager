@@ -138,7 +138,7 @@ export function Overview() {
   const router = useRouter();
   const { profile, profileId, path } = useScope();
   const dashboard = useDashboard(profileId);
-  const preview = usePreview(profile);
+  const preview = usePreview(profile, { view: 'meta' });
   const groups = useGroups(profileId);
   const rules = useAllRules(profileId);
   const devices = useDevices(profileId);

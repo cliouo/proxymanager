@@ -1,6 +1,6 @@
 'use client';
 
-import { createContext, useContext, useEffect, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, type ReactNode } from 'react';
 import { useParams } from 'next/navigation';
 import { useGroups, useProfiles } from '@/ui/data/hooks';
 import type { Profile } from '@/ui/data/types';
@@ -44,13 +44,11 @@ export function useRouteProfileName(): string | null {
 
 export function ScopeProvider({ profile, profiles, children }: { profile: Profile; profiles: Profile[]; children: ReactNode }) {
   useEffect(() => rememberProfile(profile.name), [profile.name]);
-  return (
-    <ScopeContext.Provider
-      value={{ profile, profileId: profile.id, profiles, path: (sub) => profilePath(profile.name, sub) }}
-    >
-      {children}
-    </ScopeContext.Provider>
+  const value = useMemo<ScopeValue>(
+    () => ({ profile, profileId: profile.id, profiles, path: (sub) => profilePath(profile.name, sub) }),
+    [profile, profiles],
   );
+  return <ScopeContext.Provider value={value}>{children}</ScopeContext.Provider>;
 }
 
 /**
@@ -62,14 +60,18 @@ export function ScopeProvider({ profile, profiles, children }: { profile: Profil
 export function ActiveLineColors({ children }: { children: ReactNode }) {
   const profile = useActiveProfile();
   const groups = useGroups(profile?.id ?? null);
-  const names = (groups.data ?? [])
-    .slice()
-    .sort((a, b) => {
-      const pa = a.kind === 'filter' || a.kind === 'all' ? 1 : 0;
-      const pb = b.kind === 'filter' || b.kind === 'all' ? 1 : 0;
-      return pa - pb || a.rank - b.rank;
-    })
-    .map((g) => g.name);
+  const names = useMemo(
+    () =>
+      (groups.data ?? [])
+        .slice()
+        .sort((a, b) => {
+          const pa = a.kind === 'filter' || a.kind === 'all' ? 1 : 0;
+          const pb = b.kind === 'filter' || b.kind === 'all' ? 1 : 0;
+          return pa - pb || a.rank - b.rank;
+        })
+        .map((g) => g.name),
+    [groups.data],
+  );
   return <LineColorProvider groupNames={names}>{children}</LineColorProvider>;
 }
 

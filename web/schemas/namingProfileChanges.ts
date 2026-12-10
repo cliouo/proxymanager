@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { ProxyGroupSchema } from './proxyGroup';
 import { RuleSchema } from './rule';
 

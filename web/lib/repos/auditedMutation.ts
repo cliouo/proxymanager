@@ -69,6 +69,68 @@ export async function auditedMutation<T>(
   };
   const mutation = context.mutation;
   if (!mutation) {
+    if (identity) {
+      const noOpScript = `
+local auditIndex = KEYS[1]
+local auditBody = KEYS[2]
+local receiptKey = KEYS[3]
+local receipt = redis.call('GET', receiptKey)
+if receipt then return {4, receipt} end
+local events = cjson.decode(ARGV[1])
+if #events > 0 then
+  local indexType = redis.call('TYPE', auditIndex).ok
+  local bodyType = redis.call('TYPE', auditBody).ok
+  if (indexType ~= 'none' and indexType ~= 'zset') or (bodyType ~= 'none' and bodyType ~= 'hash') then
+    return redis.error_reply('Invalid audit storage type')
+  end
+  for _, eventRaw in ipairs(events) do
+    local event = cjson.decode(eventRaw)
+    if event.undoes then
+      local original = redis.call('HGET', auditBody, event.undoes)
+      if not original or cjson.decode(original).undone_by then return {0, 'undo-conflict'} end
+    end
+  end
+  for _, eventRaw in ipairs(events) do
+    local event = cjson.decode(eventRaw)
+    redis.call('ZADD', auditIndex, event.ts, event.id)
+    redis.call('HSET', auditBody, event.id, eventRaw)
+    if event.undoes then
+      local originalRaw = redis.call('HGET', auditBody, event.undoes)
+      local original = cjson.decode(originalRaw)
+      if not original.undone_by then
+        local trimmed = string.match(originalRaw, '^(.-)%s*$')
+        local linked = string.sub(trimmed, 1, -2) .. ',"undone_by":' .. cjson.encode(event.id) .. '}'
+        redis.call('HSET', auditBody, event.undoes, linked)
+      end
+    end
+  end
+end
+redis.call('SET', receiptKey, ARGV[2], 'EX', 86400)
+return {1, ''}
+`;
+      const noOpResponse = (await getRedis().eval(
+        noOpScript,
+        [REDIS_KEYS.audit.events, REDIS_KEYS.audit.byId, receiptKey],
+        [
+          JSON.stringify(result.events.map((event) => JSON.stringify(event))),
+          JSON.stringify({ fingerprint: identity.fingerprint, result }),
+        ],
+      )) as [number, string];
+      if (noOpResponse[0] === 4) {
+        const receipt =
+          typeof noOpResponse[1] === 'string' ? JSON.parse(noOpResponse[1]) : noOpResponse[1];
+        if (receipt.fingerprint !== identity.fingerprint)
+          throw ProblemDetailsError.conflict(
+            'Idempotency-Key was already used for a different operation.',
+          );
+        return receipt.result;
+      }
+      if (noOpResponse[0] !== 1)
+        throw ProblemDetailsError.preconditionFailed('配置或历史记录已被修改，请刷新后重试。');
+      await Promise.all(context.effects.map((effect) => effect().catch(() => undefined)));
+      if (result.events.length > 0) await trimEvents().catch(() => undefined);
+      return result;
+    }
     // Empty configuration write sets can still carry audit events and advisory writes.
     await persistBuiltEvents(result.events);
     await Promise.all(context.effects.map((effect) => effect().catch(() => undefined)));

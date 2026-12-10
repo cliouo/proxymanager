@@ -17,7 +17,7 @@
  * are opaque `src-` handles, never stable keys.
  */
 
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { RecognitionRuleSchema } from '@/schemas/operator';
 import { validateTemplate } from '@/lib/proxies/naming';
 

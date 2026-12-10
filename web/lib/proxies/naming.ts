@@ -133,13 +133,13 @@ export function effectiveNodeRecognition(
   };
 }
 
-const TAG_PATTERNS: ReadonlyArray<readonly [LineTag, RegExp]> = [
-  ['IEPL', /\biepl\b/gi],
-  ['IPLC', /\biplc\b/gi],
-  ['专线', /专线|專線/g],
-  ['BGP', /\bbgp\b/gi],
-  ['家宽', /家庭宽带|家庭寬帶|家宽|家寬/g],
-  ['原生', /原生|\bnative\b/gi],
+const TAG_PATTERNS: ReadonlyArray<readonly [LineTag, RegExp, RegExp]> = [
+  ['IEPL', /\biepl\b/i, /\biepl\b/gi],
+  ['IPLC', /\biplc\b/i, /\biplc\b/gi],
+  ['专线', /专线|專線/, /专线|專線/g],
+  ['BGP', /\bbgp\b/i, /\bbgp\b/gi],
+  ['家宽', /家庭宽带|家庭寬帶|家宽|家寬/, /家庭宽带|家庭寬帶|家宽|家寬/g],
+  ['原生', /原生|\bnative\b/i, /原生|\bnative\b/gi],
 ];
 
 export function canonicalTags(tags: readonly string[]): LineTag[] {
@@ -149,10 +149,10 @@ export function canonicalTags(tags: readonly string[]): LineTag[] {
 function recognizeTags(name: string): { tags: LineTag[]; residual: string } {
   const tags: LineTag[] = [];
   let residual = name;
-  for (const [tag, pattern] of TAG_PATTERNS) {
-    if (new RegExp(pattern.source, pattern.flags).test(name)) {
+  for (const [tag, testPattern, replacePattern] of TAG_PATTERNS) {
+    if (testPattern.test(name)) {
       tags.push(tag);
-      residual = residual.replace(new RegExp(pattern.source, pattern.flags), ' ');
+      residual = residual.replace(replacePattern, ' ');
     }
   }
   return { tags, residual };
@@ -721,9 +721,20 @@ function tidyFragment(fragment: string): string {
     .trim();
 }
 
+const MAX_RULE_PATTERN_CACHE = 512;
+const compiledRulePatternCache = new Map<string, RegExp>();
+
 /** Compile a recognition-rule pattern (validated by the schema already). */
 function compileRulePattern(pattern: string): RegExp {
-  return new RegExp(pattern, 'i');
+  const cached = compiledRulePatternCache.get(pattern);
+  if (cached !== undefined) return cached;
+  const re = new RegExp(pattern, 'i');
+  if (compiledRulePatternCache.size >= MAX_RULE_PATTERN_CACHE) {
+    const oldest = compiledRulePatternCache.keys().next().value;
+    if (oldest !== undefined) compiledRulePatternCache.delete(oldest);
+  }
+  compiledRulePatternCache.set(pattern, re);
+  return re;
 }
 
 /**
@@ -807,7 +818,7 @@ function applyRecognitionRules(
 export function recognizeName(
   name: string,
   rules?: RecognitionRule[],
-  options?: { detectInfo?: boolean },
+  options?: { detectInfo?: boolean; computeAmbiguity?: boolean },
 ): RecognizedName {
   if (options?.detectInfo !== false && isInfoNodeName(name)) {
     return {
@@ -860,8 +871,9 @@ export function recognizeName(
     base = `${base.slice(0, vt.start)} ${base.slice(vt.end)}`;
   }
 
-  const regionSignals = countRegionSignals(name, flagCode);
-  const routeSignals = countRouteSignals(name);
+  const computeAmbiguity = options?.computeAmbiguity !== false;
+  const regionSignals = computeAmbiguity ? countRegionSignals(name, flagCode) : 0;
+  const routeSignals = computeAmbiguity ? countRouteSignals(name) : 0;
   const confidence: Partial<Record<NamingField, FactConfidence>> = {};
   const ambiguousFields: NamingField[] = [];
   if (region !== null) {
@@ -922,6 +934,10 @@ export interface FormatNodeOptions {
   /** Zero-pad width for the ordinal. */
   indexWidth?: number;
   config: RenameTemplateConfig;
+  /** Precompiled template tokens (internal hoist for applyRenameTemplate). */
+  compiledTokens?: TemplateToken[];
+  /** Precomputed template field flags (paired with compiledTokens). */
+  templateFlags?: { usesIndex: boolean; usesSource: boolean; usesTags: boolean; usesEmoji: boolean };
 }
 
 /** Escape a literal for safe use in a RegExp. */
@@ -974,11 +990,23 @@ export function applyNodeRecognitionFacts(
   return result;
 }
 
+const MAX_STRIP_DELIMITED_CACHE = 256;
+const stripDelimitedRegexCache = new Map<string, RegExp>();
+
 /** Remove every delimiter-bounded occurrence of `literal` from `text`. */
 function stripDelimited(text: string, literal: string): string {
-  const escaped = escapeRegExp(literal);
+  let re = stripDelimitedRegexCache.get(literal);
+  if (re === undefined) {
+    const escaped = escapeRegExp(literal);
+    re = new RegExp(`(?:^|[\\s\\-_·|:：])${escaped}(?=$|[\\s\\-_·|:：])`, 'g');
+    if (stripDelimitedRegexCache.size >= MAX_STRIP_DELIMITED_CACHE) {
+      const oldest = stripDelimitedRegexCache.keys().next().value;
+      if (oldest !== undefined) stripDelimitedRegexCache.delete(oldest);
+    }
+    stripDelimitedRegexCache.set(literal, re);
+  }
   return text
-    .replace(new RegExp(`(?:^|[\\s\\-_·|:：])${escaped}(?=$|[\\s\\-_·|:：])`, 'g'), ' ')
+    .replace(re, ' ')
     .replace(/\s+/g, ' ')
     .replace(/^[\s\-_·|:：,，]+/, '')
     .replace(/[\s\-_·|:：,，]+$/, '')
@@ -1039,15 +1067,21 @@ export function formatNodeName(opts: FormatNodeOptions): string {
   const { name, config } = opts;
   if (opts.facts?.info !== false && isInfoNodeName(opts.rawName ?? name)) return name;
   let tokens: TemplateToken[];
-  try {
-    tokens = compileTemplate(config.template);
-  } catch {
-    // A schema-validated template never fails here; belt-and-braces fallback
-    // keeps a corrupted persisted row from emitting garbage.
-    return name;
+  if (opts.compiledTokens !== undefined) {
+    tokens = opts.compiledTokens;
+  } else {
+    try {
+      tokens = compileTemplate(config.template);
+    } catch {
+      // A schema-validated template never fails here; belt-and-braces fallback
+      // keeps a corrupted persisted row from emitting garbage.
+      return name;
+    }
   }
-  const usesIndex = templateUsesIndex(tokens);
-  const usesSource = templateUsesSource(tokens);
+  const usesIndex = opts.templateFlags?.usesIndex ?? templateUsesIndex(tokens);
+  const usesSource = opts.templateFlags?.usesSource ?? templateUsesSource(tokens);
+  const usesTags = opts.templateFlags?.usesTags ?? templateUsesField(tokens, 'tags');
+  const usesEmoji = opts.templateFlags?.usesEmoji ?? templateUsesField(tokens, 'emoji');
 
   // The selected source alias is normalized ONCE: the same trimmed literal is
   // used for matching (stripping an already-present component) and for output,
@@ -1083,10 +1117,13 @@ export function formatNodeName(opts: FormatNodeOptions): string {
   const recognizedBase = recognizeName(
     alias ? stripDelimited(recognitionName, alias) : recognitionName,
     config.recognitionRules,
-    { detectInfo: false },
+    { detectInfo: false, computeAmbiguity: false },
   );
   const recognizedRaw = alias
-    ? recognizeName(recognitionName, config.recognitionRules, { detectInfo: false })
+    ? recognizeName(recognitionName, config.recognitionRules, {
+        detectInfo: false,
+        computeAmbiguity: false,
+      })
     : recognizedBase;
   const recognized = applyNodeRecognitionFacts(
     { ...recognizedBase, region: recognizedBase.region === 'CN' && cnFlagTextRegion(recognitionName)
@@ -1096,7 +1133,7 @@ export function formatNodeName(opts: FormatNodeOptions): string {
   opts.onRecognized?.({ region: recognized.region ?? undefined, tags: [...recognized.tags], rate: recognized.rate ?? undefined,
     route: recognized.route === '中转' || recognized.route === '直连' || recognized.route === '落地' || recognized.route === '入口' ? recognized.route : undefined,
     vendor: recognized.vendor ?? undefined });
-  if (templateUsesField(tokens, 'tags')) {
+  if (usesTags) {
     recognized.base = recognizeTags(recognized.base).residual;
     for (const rule of config.recognitionRules ?? []) {
       if (rule.field !== 'tag') continue;
@@ -1112,7 +1149,7 @@ export function formatNodeName(opts: FormatNodeOptions): string {
   ctx.tags = recognized.tags.join(' ');
 
   const flagCode =
-    recognized.region && templateUsesField(tokens, 'emoji')
+    recognized.region && usesEmoji
       ? (config.tw2cn && recognized.region === 'TW') ||
         (codeFromFlag(recognitionName) === 'CN' && ['TW', 'HK', 'MO'].includes(recognized.region))
         ? 'CN'
@@ -1416,7 +1453,21 @@ export function applyRenameTemplate(
   });
 
   const list = surviving.map((s) => s.proxy);
-  const usesIndex = templateUsesIndex(compileTemplateSafe(config.template));
+  let compiledTokens: TemplateToken[] | undefined;
+  try {
+    compiledTokens = compileTemplate(config.template);
+  } catch {
+    compiledTokens = undefined;
+  }
+  const templateFlags = compiledTokens
+    ? {
+        usesIndex: templateUsesIndex(compiledTokens),
+        usesSource: templateUsesSource(compiledTokens),
+        usesTags: templateUsesField(compiledTokens, 'tags'),
+        usesEmoji: templateUsesField(compiledTokens, 'emoji'),
+      }
+    : undefined;
+  const usesIndex = templateFlags?.usesIndex ?? false;
 
   // Per-source ordinals (first pass): persisted assignment → unambiguous
   // upstream ordinal → input order. The width adapts to the LARGEST ordinal
@@ -1442,7 +1493,9 @@ export function applyRenameTemplate(
       const name = typeof p.name === 'string' ? p.name : '';
       if (name !== '') {
         const rules = effectiveNodeRecognition(p, config.recognitionRules).rules;
-        const upstream = upstreamOrdinalOf(recognizeName(name, rules).base);
+        const upstream = upstreamOrdinalOf(
+          recognizeName(name, rules, { computeAmbiguity: false }).base,
+        );
         if (upstream !== null && upstream > 0) ordinal = upstream;
       }
     }
@@ -1475,7 +1528,7 @@ export function applyRenameTemplate(
     let facts: NodeRecognitionFacts | undefined;
 
     const formatted =
-      name === '' || envelopeOf(p)?.subscriptionInfo
+      name === '' || envelopeOf(p)?.subscriptionInfo || compiledTokens === undefined
         ? name
         : formatNodeName({
             name,
@@ -1486,6 +1539,8 @@ export function applyRenameTemplate(
             indexWidth: Math.max(2, widthBySource.get(key) ?? 2),
             config: { ...config, recognitionRules: recognition.rules },
             facts: recognition.facts,
+            compiledTokens,
+            templateFlags,
             onRecognized: (recognized) => { facts = recognized; },
           });
     candidates.push({ proxy: p, facts, name, formatted, changed: name !== '' && formatted !== name });
@@ -1513,6 +1568,7 @@ export function applyRenameTemplate(
   }
 
   const taken = new Set<string>(reserved);
+  const nextCounter = new Map<string, number>();
   const collisions: string[] = [];
   const collisionNodes: Array<{
     name: string;
@@ -1542,15 +1598,20 @@ export function applyRenameTemplate(
         ? ` · ${sourceLabel}-${String(ordinal).padStart(Math.max(2, widthBySource.get(sourceKey ?? '') ?? 2), '0')}`
         : null;
     let final = c.formatted;
-    let n = 2;
-    while (taken.has(final)) {
+    if (taken.has(final)) {
       const meaningful = suffix ? `${c.formatted}${suffix}` : null;
       if (meaningful && !taken.has(meaningful)) {
         final = meaningful;
-        break;
+      } else {
+        const base = meaningful ?? c.formatted;
+        let n = nextCounter.get(base) ?? 2;
+        final = `${base} #${n}`;
+        while (taken.has(final)) {
+          n += 1;
+          final = `${base} #${n}`;
+        }
+        nextCounter.set(base, n + 1);
       }
-      final = `${meaningful ?? c.formatted} #${n}`;
-      n += 1;
     }
     if (final !== c.formatted) collisions.push(c.formatted);
     taken.add(final);
@@ -1570,10 +1631,13 @@ export function applyRenameTemplate(
       list.push({ index: i, proxy: c.proxy });
       byFormatted.set(c.formatted, list);
     });
+    let proxyIndex: Map<Record<string, unknown>, number> | undefined;
     for (const [name, members] of byFormatted) {
       if (members.length < 2) continue;
-      const proxyIndex = new Map<Record<string, unknown>, number>();
-      proxies.forEach((p, i) => proxyIndex.set(p, i));
+      if (proxyIndex === undefined) {
+        proxyIndex = new Map<Record<string, unknown>, number>();
+        proxies.forEach((p, i) => proxyIndex!.set(p, i));
+      }
       const participants: Array<{
         resolvedTo: string;
         rawName: string;

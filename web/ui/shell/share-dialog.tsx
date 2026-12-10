@@ -1,7 +1,6 @@
 'use client';
 
 import { useEffect, useMemo, useState } from 'react';
-import QRCode from 'qrcode';
 import { useTheme } from 'next-themes';
 import { CircleAlert, ExternalLink, FileCode2, LayoutTemplate, MonitorSmartphone, QrCode, RefreshCw, Share2, Smartphone } from 'lucide-react';
 import { Button as UiButton } from '@ui-sdk/react/button';
@@ -20,14 +19,19 @@ export function QrImage({ text, size = 176, className }: { text: string; size?: 
   const [svg, setSvg] = useState<string | null>(null);
   useEffect(() => {
     let cancelled = false;
-    QRCode.toString(text, {
-      type: 'svg',
-      margin: 0,
-      errorCorrectionLevel: 'M',
-      color: { dark: resolvedTheme === 'dark' ? '#ededef' : '#18181b', light: '#00000000' },
-    }).then((value) => {
-      if (!cancelled) setSvg(value);
-    });
+    void import('qrcode')
+      .then((mod) =>
+        mod.default.toString(text, {
+          type: 'svg',
+          margin: 0,
+          errorCorrectionLevel: 'M',
+          color: { dark: resolvedTheme === 'dark' ? '#ededef' : '#18181b', light: '#00000000' },
+        }),
+      )
+      .then((value) => {
+        if (!cancelled) setSvg(value);
+      })
+      .catch(() => undefined);
     return () => {
       cancelled = true;
     };

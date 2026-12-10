@@ -1,6 +1,20 @@
-import { z } from "zod";
+import {
+  getHttpEtagEntry,
+  invalidateHttpEtagPrefix,
+  setHttpEtagEntry,
+} from "./cache";
 import type { BackendTarget, BackendProfile, BackendRule } from "./messages";
 import type { Settings } from "./settings";
+import { isUuid, isValidUrl } from "./validation";
+
+const BACKEND_TIMEOUT_MS = 10_000;
+const MAX_GET_RETRIES = 2;
+const RETRY_BASE_DELAY_MS = 150;
+const RETRYABLE_GET_STATUSES = new Set([429, 502, 503, 504]);
+
+const SCOPED_PATH_RE = /^\/api\/v1\/(?:rules|policies|anchors)(?:[/?]|$)/;
+const ETAG_CACHEABLE_PATH_RE =
+  /^\/api\/v1\/(?:profiles|policies|anchors|rules)(?:[/?]|$)/;
 
 export class BackendError extends Error {
   constructor(
@@ -11,6 +25,34 @@ export class BackendError extends Error {
     super(message);
     this.name = "BackendError";
   }
+}
+
+/**
+ * In-memory-only per-session capability cache keyed by `(fetchImpl, origin)`.
+ *
+ * SECURITY / DOWNGRADE INVARIANT:
+ * - NEVER persisted to chrome.storage.local: if the server rolls back or the
+ *   MV3 service worker restarts, capabilities are re-verified fail-closed.
+ * - Keying by `globalThis.fetch` isolates test mocks automatically while
+ *   deduplicating concurrent and sequential calls within a single SW session.
+ */
+const metaCapabilitiesByFetch = new WeakMap<
+  typeof fetch,
+  Map<string, Promise<boolean>>
+>();
+
+export function clearBackendCapabilityCache(): void {
+  metaCapabilitiesByFetch.delete(globalThis.fetch);
+}
+
+function getOriginCapabilityMap(): Map<string, Promise<boolean>> {
+  const fn = globalThis.fetch;
+  let map = metaCapabilitiesByFetch.get(fn);
+  if (!map) {
+    map = new Map();
+    metaCapabilitiesByFetch.set(fn, map);
+  }
+  return map;
 }
 
 function ensureBackend(settings: Settings): { url: string; key: string } {
@@ -30,29 +72,143 @@ function ensureBackend(settings: Settings): { url: string; key: string } {
   };
 }
 
-async function call<T>(
+function buildTimeoutSignal(
+  existing: AbortSignal | null | undefined,
+  timeoutMs: number,
+): AbortSignal | undefined {
+  if (
+    typeof AbortSignal === "undefined" ||
+    typeof AbortSignal.timeout !== "function"
+  ) {
+    return existing ?? undefined;
+  }
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!existing) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([existing, timeoutSignal]);
+  }
+  return existing;
+}
+
+function sleepWithJitter(attempt: number): Promise<void> {
+  const base = RETRY_BASE_DELAY_MS * 2 ** attempt;
+  const jitter = Math.floor(Math.random() * Math.max(25, base * 0.4));
+  return new Promise((resolve) => globalThis.setTimeout(resolve, base + jitter));
+}
+
+function isAbortOrTimeoutError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "AbortError" || error.name === "TimeoutError")
+  );
+}
+
+async function fetchWithTimeoutAndRetry(
+  url: string,
+  init: RequestInit,
+  method: string,
+): Promise<Response> {
+  const canRetry = method === "GET";
+  const maxAttempts = canRetry ? 1 + MAX_GET_RETRIES : 1;
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const signal = buildTimeoutSignal(init.signal, BACKEND_TIMEOUT_MS);
+    try {
+      const res = await fetch(url, { ...init, signal });
+      if (
+        canRetry &&
+        attempt + 1 < maxAttempts &&
+        RETRYABLE_GET_STATUSES.has(res.status)
+      ) {
+        await res.body?.cancel().catch(() => undefined);
+        await sleepWithJitter(attempt);
+        continue;
+      }
+      return res;
+    } catch (error) {
+      if (isAbortOrTimeoutError(error)) {
+        if (init.signal?.aborted) throw error;
+        throw new BackendError(
+          `Backend request timed out after ${BACKEND_TIMEOUT_MS}ms`,
+        );
+      }
+      if (canRetry && attempt + 1 < maxAttempts) {
+        await sleepWithJitter(attempt);
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw new BackendError("Backend request failed");
+}
+
+async function ensureProfileIdScopeCapability(
+  settings: Settings,
+  origin: string,
+): Promise<void> {
+  const map = getOriginCapabilityMap();
+  let check = map.get(origin);
+  if (!check) {
+    check = rawCall<{ data?: { capabilities?: { profileIdScope?: boolean } } }>(
+      settings,
+      "/api/v1/meta",
+      { cache: "no-store" },
+    )
+      .then((meta) => {
+        const supported = meta?.data?.capabilities?.profileIdScope === true;
+        if (!supported) map.delete(origin);
+        return supported;
+      })
+      .catch((error) => {
+        map.delete(origin);
+        throw error;
+      });
+    map.set(origin, check);
+  }
+  const supported = await check;
+  if (!supported) {
+    throw new BackendError(
+      "服务器不支持 Profile ID 作用域，请先升级服务器。已停止规则写回。",
+    );
+  }
+}
+
+async function rawCall<T>(
   settings: Settings,
   path: string,
   init?: RequestInit,
 ): Promise<T> {
   const { url, key } = ensureBackend(settings);
-  if (/^\/api\/v1\/(?:rules|policies|anchors)(?:[/?]|$)/.test(path)) {
-    if (!z.string().uuid().safeParse(settings.profileId).success) throw new BackendError('请选择目标 Profile。');
-    const meta = await call<{ data: { capabilities?: { profileIdScope?: boolean } } }>(settings, '/api/v1/meta');
-    if (meta.data.capabilities?.profileIdScope !== true) throw new BackendError('服务器不支持 Profile ID 作用域，请先升级服务器。已停止规则写回。');
-    const scoped = new URL(path, url);
-    scoped.searchParams.set('profileId', settings.profileId);
-    path = scoped.pathname + scoped.search;
-  }
+  const method = (init?.method ?? "GET").toUpperCase();
+  const useEtagCache =
+    method === "GET" &&
+    init?.cache !== "no-store" &&
+    ETAG_CACHEABLE_PATH_RE.test(path);
+
+  const cached = useEtagCache ? await getHttpEtagEntry<T>(url, path) : null;
+
   const headers: Record<string, string> = {
     Authorization: `Bearer ${key}`,
     "X-Source": "extension",
     ...((init?.headers as Record<string, string> | undefined) ?? {}),
   };
+  if (cached?.etag && !("If-None-Match" in headers)) {
+    headers["If-None-Match"] = cached.etag;
+  }
   if (init?.body && !("Content-Type" in headers)) {
     headers["Content-Type"] = "application/json";
   }
-  const res = await fetch(`${url}${path}`, { ...init, credentials: "omit", headers });
+
+  const res = await fetchWithTimeoutAndRetry(
+    `${url}${path}`,
+    { ...init, credentials: "omit", headers },
+    method,
+  );
+
+  if (res.status === 304 && cached) {
+    return cached.body;
+  }
+
   const text = await res.text();
   let body: unknown = undefined;
   if (text) {
@@ -70,34 +226,90 @@ async function call<T>(
       problem.detail,
     );
   }
+
+  if (useEtagCache) {
+    const etag = res.headers?.get?.("etag");
+    if (etag) {
+      await setHttpEtagEntry(url, path, etag, body as T);
+    }
+  }
+
   return body as T;
 }
 
+async function call<T>(
+  settings: Settings,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
+  const { url } = ensureBackend(settings);
+  if (SCOPED_PATH_RE.test(path)) {
+    if (!isUuid(settings.profileId)) {
+      throw new BackendError("请选择目标 Profile。");
+    }
+    await ensureProfileIdScopeCapability(settings, url);
+    const scoped = new URL(path, url);
+    scoped.searchParams.set("profileId", settings.profileId);
+    path = scoped.pathname + scoped.search;
+  }
+  return rawCall<T>(settings, path, init);
+}
+
 export function targetFromSettings(settings: Settings): BackendTarget {
-  if (!settings.profileId) throw new BackendError('请选择目标 Profile。');
-  return { origin: ensureBackend(settings).url, profileId: settings.profileId, profileName: settings.profileName };
+  if (!settings.profileId) throw new BackendError("请选择目标 Profile。");
+  return {
+    origin: ensureBackend(settings).url,
+    profileId: settings.profileId,
+    profileName: settings.profileName,
+  };
 }
 
-export function bindBackendTarget(settings: Settings, target: BackendTarget): Settings {
-  const parsed = z.object({ origin: z.string().url(), profileId: z.string().uuid(), profileName: z.string() }).safeParse(target);
-  if (!parsed.success) throw new BackendError('原始写入目标未记录，无法安全执行。');
+export function bindBackendTarget(
+  settings: Settings,
+  target: BackendTarget,
+): Settings {
+  if (
+    !target ||
+    typeof target !== "object" ||
+    !isValidUrl(target.origin) ||
+    !isUuid(target.profileId) ||
+    typeof target.profileName !== "string"
+  ) {
+    throw new BackendError("原始写入目标未记录，无法安全执行。");
+  }
   const current = ensureBackend(settings).url;
-  if (parsed.data.origin !== current) throw new BackendError('请先连接原始后端实例，再执行此操作。');
-  return { ...settings, profileId: parsed.data.profileId, profileName: parsed.data.profileName };
+  if (target.origin !== current) {
+    throw new BackendError("请先连接原始后端实例，再执行此操作。");
+  }
+  return {
+    ...settings,
+    profileId: target.profileId,
+    profileName: target.profileName,
+  };
 }
 
-export async function backendProfiles(settings: Settings): Promise<BackendProfile[]> {
-  const meta = await call<{ data: { capabilities?: { profileIdScope?: boolean } } }>(settings, '/api/v1/meta');
-  if (meta.data.capabilities?.profileIdScope !== true) throw new BackendError('服务器不支持 Profile ID 作用域，请先升级服务器。已停止规则写回。');
-  const res = await call<{ data: BackendProfile[] }>(settings, '/api/v1/profiles');
+export async function backendProfiles(
+  settings: Settings,
+): Promise<BackendProfile[]> {
+  const { url } = ensureBackend(settings);
+  await ensureProfileIdScopeCapability(settings, url);
+  const res = await rawCall<{ data: BackendProfile[] }>(
+    settings,
+    "/api/v1/profiles",
+  );
   return res.data;
 }
 
 export async function backendHealth(settings: Settings): Promise<unknown> {
   const { url } = ensureBackend(settings);
-  const res = await fetch(`${url}/api/v1/health`);
-  if (!res.ok)
+  const res = await fetchWithTimeoutAndRetry(
+    `${url}/api/v1/health`,
+    { credentials: "omit", cache: "no-store" },
+    "GET",
+  );
+  if (!res.ok) {
     throw new BackendError(`Backend health HTTP ${res.status}`, res.status);
+  }
   return res.json();
 }
 
@@ -159,20 +371,50 @@ export async function backendImportManualSubscription(
   );
 }
 
+interface RulePageResponse {
+  data: BackendRule[];
+  meta: { total: number; configVersion: number };
+}
+
 export async function backendListRulesByAnchor(
   settings: Settings,
   anchor: string,
 ): Promise<BackendRule[]> {
-  const rules: BackendRule[] = [];
-  let version: number | undefined;
-  for (let offset = 0; ; offset += 500) {
-    const qs = new URLSearchParams({ anchor, limit: "500", offset: String(offset) });
-    const res = await call<{ data: BackendRule[]; meta: { total: number; configVersion: number } }>(settings, `/api/v1/rules?${qs}`);
-    if (version !== undefined && version !== res.meta.configVersion) throw new BackendError('规则在读取期间发生变化，请重试。');
-    version = res.meta.configVersion;
-    rules.push(...res.data);
-    if (rules.length >= res.meta.total || res.data.length === 0) return rules;
+  const pageSize = 500;
+  const firstQs = new URLSearchParams({
+    anchor,
+    limit: String(pageSize),
+    offset: "0",
+  });
+  const first = await call<RulePageResponse>(settings, `/api/v1/rules?${firstQs}`);
+  const rules: BackendRule[] = [...first.data];
+  const version = first.meta.configVersion;
+  if (rules.length >= first.meta.total || first.data.length === 0) {
+    return rules;
   }
+
+  const remainingOffsets: number[] = [];
+  for (let offset = pageSize; offset < first.meta.total; offset += pageSize) {
+    remainingOffsets.push(offset);
+  }
+  const restPages = await Promise.all(
+    remainingOffsets.map((offset) => {
+      const qs = new URLSearchParams({
+        anchor,
+        limit: String(pageSize),
+        offset: String(offset),
+      });
+      return call<RulePageResponse>(settings, `/api/v1/rules?${qs}`);
+    }),
+  );
+
+  for (const page of restPages) {
+    if (page.meta.configVersion !== version) {
+      throw new BackendError("规则在读取期间发生变化，请重试。");
+    }
+    rules.push(...page.data);
+  }
+  return rules;
 }
 
 export async function backendDeleteRule(
@@ -182,6 +424,7 @@ export async function backendDeleteRule(
   await call<unknown>(settings, `/api/v1/rules/${encodeURIComponent(ruleId)}`, {
     method: "DELETE",
   });
+  await invalidateHttpEtagPrefix(ensureBackend(settings).url, "/api/v1/rules");
 }
 
 export async function backendCreateRule(
@@ -199,6 +442,7 @@ export async function backendCreateRule(
     method: "POST",
     body: JSON.stringify(rule),
   });
+  await invalidateHttpEtagPrefix(ensureBackend(settings).url, "/api/v1/rules");
   return res.data;
 }
 
@@ -233,6 +477,7 @@ export async function backendCreateRulesBatch(
     method: "POST",
     body: JSON.stringify({ ops }),
   });
+  await invalidateHttpEtagPrefix(ensureBackend(settings).url, "/api/v1/rules");
   const outcomes = res.results.map((r) => {
     if (r.status >= 200 && r.status < 300 && r.data?.id) {
       return { status: "ok" as const, ruleId: r.data.id };

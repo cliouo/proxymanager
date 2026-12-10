@@ -67,25 +67,51 @@ export function GroupsWorkspace({ children }: { children: ReactNode }) {
     if (wantsNew) router.replace(pathname);
   };
 
-  const value: WorkspaceValue = {
-    profile,
-    profileId,
-    path,
-    book,
-    groups,
-    ruleCounts: summary.data?.policies ?? {},
-    rulesLoaded: !!summary.data,
-    catalog,
-    summaryCtx,
-    templates: templates.data,
-    frontPools,
-    brokenBindings,
-    selectedId,
-    hrefFor,
-    select,
-    openCreate: () => setCreateOpen(true),
-    openTemplates: () => setTemplatesOpen(true),
-  };
+  const openCreate = useCallback(() => setCreateOpen(true), []);
+  const openTemplates = useCallback(() => setTemplatesOpen(true), []);
+  const ruleCounts = useMemo(() => summary.data?.policies ?? {}, [summary.data]);
+  const rulesLoaded = !!summary.data;
+
+  const value = useMemo<WorkspaceValue>(
+    () => ({
+      profile,
+      profileId,
+      path,
+      book,
+      groups,
+      ruleCounts,
+      rulesLoaded,
+      catalog,
+      summaryCtx,
+      templates: templates.data,
+      frontPools,
+      brokenBindings,
+      selectedId,
+      hrefFor,
+      select,
+      openCreate,
+      openTemplates,
+    }),
+    [
+      profile,
+      profileId,
+      path,
+      book,
+      groups,
+      ruleCounts,
+      rulesLoaded,
+      catalog,
+      summaryCtx,
+      templates.data,
+      frontPools,
+      brokenBindings,
+      selectedId,
+      hrefFor,
+      select,
+      openCreate,
+      openTemplates,
+    ],
+  );
 
   const selected = groups.find((g) => g.id === selectedId);
 

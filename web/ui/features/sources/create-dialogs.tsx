@@ -8,7 +8,7 @@ import { ChevronRight, Globe, HardDrive } from 'lucide-react';
 import { api } from '@/ui/data/api';
 import { refreshShared } from '@/ui/data/hooks';
 import type { CollectionCreate, SubscriptionCreate } from '@/ui/data/types';
-import { CodeEditor } from '@/ui/editor/code-editor';
+import { LazyCodeEditor as CodeEditor } from '@/ui/editor/lazy-code-editor';
 import { cn } from '@/ui/lib/cn';
 import {
   Button,
