@@ -11,7 +11,16 @@ import type { Settings } from "./settings";
 
 export interface BackendTarget { origin: string; profileId: string; profileName: string }
 export interface BackendProfile { id: string; name: string }
+export interface ExtensionBootstrap {
+  capabilities: { profileIdScope?: boolean; [key: string]: unknown };
+  profiles: BackendProfile[];
+  activeProfileId: string | null;
+  policies: string[];
+  anchors: string[];
+  configVersion: number;
+}
 export type Request =
+  | { type: "getBootstrap"; profileId?: string; settings?: Settings }
   | { type: "getProfiles"; settings?: Settings }
   | { type: "listDomains"; tabId: number }
   | { type: "listUrlsForDomain"; tabId: number; domain: string }

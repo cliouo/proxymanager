@@ -1,10 +1,3 @@
-import { backendProfiles, bindBackendTarget } from "@/lib/backend";
-import type {
-  Request,
-  Response,
-  SpeedtestForDomain,
-  SpeedtestEntry,
-} from "@/lib/messages";
 import {
   BackendError,
   backendAnchors,
@@ -14,9 +7,14 @@ import {
   backendHealth,
   backendListRulesByAnchor,
   backendPolicies,
+  backendProfiles,
+  bindBackendTarget,
+  getExtensionBootstrap,
 } from "@/lib/backend";
-import { clashDelay, clashPing, clashReload } from "@/lib/clash";
-import { DomainTracker, runWithConcurrency } from "@/lib/domain-tracker";
+import type { Request, Response } from "@/lib/messages";
+import { clashPing, clashReload } from "@/lib/clash";
+import { DomainTracker } from "@/lib/domain-tracker";
+import { runSpeedtestBatch } from "@/lib/speedtest";
 import {
   getSettings,
   SETTINGS_STORAGE_KEY,
@@ -37,7 +35,6 @@ import {
   type BridgeSender,
 } from "@/lib/subscription-bridge";
 
-const SPEEDTEST_TARGET_CONCURRENCY = 5;
 const SUBSCRIPTION_BRIDGE_SCRIPT_ID = "proxymanager-subscription-bridge";
 
 interface RefreshActivation {
@@ -47,6 +44,9 @@ interface RefreshActivation {
   expiresAt: number;
 }
 
+// SECURITY INVARIANT: Keep `refreshActivations` (10s TTL < 30s SW idle) strictly
+// in SW memory — NEVER persist capability tokens to chrome.storage.session so
+// SW restarts fail closed safely without widening token attack surface.
 const refreshActivations = new Map<string, RefreshActivation>();
 
 function removeTabActivations(tabId: number): void {
@@ -229,6 +229,11 @@ async function handle(req: Request, sender?: BridgeSender): Promise<unknown> {
       await domainTracker.flush();
       return null;
     }
+    case "getBootstrap":
+      return getExtensionBootstrap(
+        await resolveSettings(req.settings),
+        req.profileId,
+      );
     case "getProfiles":
       return backendProfiles(await resolveSettings(req.settings));
     case "getPolicies": {
@@ -247,11 +252,7 @@ async function handle(req: Request, sender?: BridgeSender): Promise<unknown> {
     }
     case "speedtestBatch": {
       const settings = await getSettings();
-      return runWithConcurrency(
-        req.targets,
-        SPEEDTEST_TARGET_CONCURRENCY,
-        (target) => runOneSpeedtest(settings, target.label, target.url, req.groups),
-      );
+      return runSpeedtestBatch(settings, req.targets, req.groups);
     }
     case "createRule": {
       const settings = bindBackendTarget(await getSettings(), req.target);
@@ -375,35 +376,4 @@ async function handle(req: Request, sender?: BridgeSender): Promise<unknown> {
       );
     }
   }
-}
-
-async function runOneSpeedtest(
-  settings: Settings,
-  label: string,
-  probedUrl: string,
-  groups: string[],
-): Promise<SpeedtestForDomain> {
-  const entries: SpeedtestEntry[] = await Promise.all(
-    groups.map(async (group) => {
-      try {
-        const delayMs = await clashDelay(
-          settings,
-          group,
-          probedUrl,
-          settings.speedtestTimeoutMs,
-        );
-        return { group, delayMs };
-      } catch (err) {
-        return {
-          group,
-          delayMs: null,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
-    }),
-  );
-
-  const reachable = entries.filter((e) => e.delayMs !== null && e.delayMs > 0);
-  reachable.sort((a, b) => (a.delayMs ?? 0) - (b.delayMs ?? 0));
-  return { domain: label, probedUrl, entries, best: reachable[0] };
 }
