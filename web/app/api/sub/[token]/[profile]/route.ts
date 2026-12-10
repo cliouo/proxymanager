@@ -3,6 +3,7 @@ import { parse } from 'yaml';
 import { buildBase64Subscription, SHARE_URI_FORMAT_VERSION } from '@/lib/proxies/clashToUri';
 import { renderProfileConfig } from '@/lib/engine/renderCache';
 import { attachmentDisposition } from '@/lib/http/contentDisposition';
+import { createRouteDefer } from '@/lib/http/defer';
 import { etagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
@@ -54,6 +55,7 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     expectedProfileId: record.id,
     providerUrlBase,
     noCache,
+    defer: createRouteDefer(),
   };
   Object.defineProperty(renderOpts, Symbol.for('proxymanager.preloadedProfile'), {
     value: record,
@@ -70,15 +72,30 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
 
   // buildId is content-addressed, so it doubles as a strong ETag — Mihomo /
   // clients polling on Profile-Update-Interval can skip the body transfer.
+  const etag = `"${resolved.buildId}${asBase64 ? `-b64v${SHARE_URI_FORMAT_VERSION}` : asShadowrocket ? '-sr1' : ''}"`;
+  const ifNoneMatch = request.headers.get('if-none-match');
+  // For non-Shadowrocket formats (default Clash YAML and Base64 share links),
+  // the ETag depends solely on `resolved.buildId` + format version, so a
+  // matching If-None-Match can short-circuit 304 before parsing YAML / building
+  // share URIs. Shadowrocket stays below because `renderShadowrocket` enforces
+  // mode compatibility and may return 422 even on a matching ETag.
+  if (!asShadowrocket && ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        ETag: etag,
+        'X-Render-Cache': cache,
+      },
+    });
+  }
+
   const doc = asBase64 || asShadowrocket ? parse(resolved.content) : null;
   const proxies = Array.isArray(doc?.proxies) ? doc.proxies : [];
   const encoded = asBase64 ? buildBase64Subscription(proxies) : null;
   if (encoded && !encoded.lineCount && proxies.length)
     throw ProblemDetailsError.unprocessable('没有可导出为通用订阅的节点。');
   const conf = asShadowrocket ? renderShadowrocket(doc) : null;
-  const etag = `"${resolved.buildId}${asBase64 ? `-b64v${SHARE_URI_FORMAT_VERSION}` : asShadowrocket ? '-sr1' : ''}"`;
-  const ifNoneMatch = request.headers.get('if-none-match');
-  if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
+  if (asShadowrocket && ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
     return new Response(null, {
       status: 304,
       headers: {

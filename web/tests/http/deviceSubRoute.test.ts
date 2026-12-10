@@ -135,6 +135,7 @@ describe('/api/sub/{token}/{profile}/{device}', () => {
       expectedProfileId: 'p-home',
       providerUrlBase: 'https://pm.test/api/rule-providers/tk',
       noCache: true,
+      defer: expect.any(Function),
     });
     expect(
       (
@@ -590,6 +591,7 @@ rules: []
       expectedProfileId: 'p-home',
       providerUrlBase: 'https://pm.test/api/rule-providers/tk',
       noCache: true,
+      defer: expect.any(Function),
     });
   });
 
@@ -838,4 +840,37 @@ it('serves Shadowrocket only on the shared profile with its own validator', asyn
   expect(etag).not.toBe('"dev-build"');
   const cached = await GET(new Request(url, { headers: { 'if-none-match': etag } }), ctx('tk', 'home', ''));
   expect(cached.status).toBe(304);
+});
+
+it('short-circuits base64 304 before YAML parse and URI encoding on both profile and device routes', async () => {
+  // Invalid YAML would fail parse(resolved.content) if reached; returning 304
+  // proves If-None-Match short-circuited before format conversion.
+  const unparseable = 'proxies: [\n  unclosed';
+  getProfileByName.mockResolvedValue({ id: 'p-home', name: 'home', kind: 'normal' });
+  renderProfileConfig.mockResolvedValue(
+    rendered({ resolved: { content: unparseable, buildId: 'fast-b64' } }),
+  );
+  renderDeviceConfig.mockResolvedValue(
+    rendered({ resolved: { content: unparseable, buildId: 'fast-dev-b64' } }),
+  );
+  const { GET: profileGET } = await import('@/app/api/sub/[token]/[profile]/route');
+  const { GET: deviceGET } = await import('@/app/api/sub/[token]/[profile]/[device]/route');
+
+  const profileRes = await profileGET(
+    new Request('https://pm.test/api/sub/tk/home?format=base64', {
+      headers: { 'If-None-Match': '"fast-b64-b64v3"' },
+    }),
+    ctx('tk', 'home', ''),
+  );
+  expect(profileRes.status).toBe(304);
+  expect(profileRes.headers.get('ETag')).toBe('"fast-b64-b64v3"');
+
+  const deviceRes = await deviceGET(
+    new Request('https://pm.test/api/sub/tk/home/macbook?format=base64', {
+      headers: { 'If-None-Match': '"fast-dev-b64-b64v3"' },
+    }),
+    ctx('tk', 'home', 'macbook'),
+  );
+  expect(deviceRes.status).toBe(304);
+  expect(deviceRes.headers.get('ETag')).toBe('"fast-dev-b64-b64v3"');
 });

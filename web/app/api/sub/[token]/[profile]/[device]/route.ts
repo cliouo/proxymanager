@@ -8,6 +8,7 @@ import {
 import { describeShadowrocketIssueLocation } from '@/lib/engine/shadowrocketIssueFormat';
 import { renderDeviceConfig } from '@/lib/engine/renderCache';
 import { attachmentDisposition } from '@/lib/http/contentDisposition';
+import { createRouteDefer } from '@/lib/http/defer';
 import { etagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
@@ -90,6 +91,7 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     expectedProfileId: record.id,
     providerUrlBase: `${url.origin}/api/rule-providers/${token}`,
     noCache,
+    defer: createRouteDefer(),
   };
   Object.defineProperty(renderOpts, Symbol.for('proxymanager.preloadedProfile'), {
     value: record,
@@ -117,6 +119,13 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
   const stem = custom || `${profilePart}-${device}`;
 
   if (asBase64) {
+    // ETag depends solely on content-addressed buildId + share-URI format
+    // version, so a matching If-None-Match skips YAML parse + URI encoding.
+    const etag = `"${buildId}-b64v${SHARE_URI_FORMAT_VERSION}"`;
+    const ifNoneMatch = request.headers.get('if-none-match');
+    if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
+      return new Response(null, { status: 304, headers: { ETag: etag, 'X-Render-Cache': cache } });
+    }
     // 完整配置里的 `proxies:` 转分享链接。个别无法表达为链接的节点会被跳过,
     // 经 X-Skipped-Nodes 如实标注 —— 与资源分发链接同一套约定。
     const doc = parse(content) as { proxies?: unknown } | null;
@@ -126,11 +135,6 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
       throw ProblemDetailsError.unprocessable(
         `共 ${proxies.length} 个节点,但没有一个能表达为通用分享链接。`,
       );
-    }
-    const etag = `"${buildId}-b64v${SHARE_URI_FORMAT_VERSION}"`;
-    const ifNoneMatch = request.headers.get('if-none-match');
-    if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
-      return new Response(null, { status: 304, headers: { ETag: etag, 'X-Render-Cache': cache } });
     }
     return new Response(sub.content, {
       status: 200,

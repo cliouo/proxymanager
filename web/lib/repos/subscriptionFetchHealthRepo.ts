@@ -196,6 +196,12 @@ function parseFetchHealth(value: unknown): SubscriptionFetchHealth | null {
   return parsed.success ? parsed.data : null;
 }
 
+function isNonFallbackRedisError(error: unknown): boolean {
+  if (error instanceof DOMException && error.name === 'AbortError') return true;
+  const message = error instanceof Error ? error.message : String(error ?? '');
+  return /\b(WRONGTYPE|OOM|READONLY|NOAUTH|WRONGPASS|LOADING|BUSY)\b/i.test(message);
+}
+
 /**
  * Best-effort write of one actual-attempt health record (v2 I13). EVERY
  * outgoing record is validated against SubscriptionFetchHealthSchema BEFORE
@@ -220,14 +226,29 @@ export async function recordSubscriptionFetchHealth(
     ];
     try {
       await getRedis().eval(CAS_SUBSCRIPTION_FETCH_HEALTH, [key], args);
-    } catch {
+    } catch (evalError) {
+      // Do not mask real Redis corruption, auth/OOM failures, or timeouts with
+      // a blind SET.
+      if (isNonFallbackRedisError(evalError)) {
+        console.warn(
+          '[subscriptionFetchHealthRepo] CAS eval failed with non-fallback Redis error; skipping fallback SET',
+        );
+        return;
+      }
       // The CAS script is the normal path; if the Redis Lua surface cannot run
-      // it (older/limited Redis, platform-specific Lua restrictions), fall
-      // back to a direct SET. The CAS timestamp ordering is a best-effort
-      // optimisation for advisory health — losing it on this fallback is far
-      // better than leaving a stale-served warning on screen forever after a
-      // successful refresh. A normal CAS drop (eval returns 0) is NOT an
+      // it (older/limited Redis, platform-specific Lua restrictions), perform a
+      // read-then-write check in JS so an older attempt still cannot overwrite
+      // a newer health timestamp. A normal CAS drop (eval returns 0) is NOT an
       // exception and never reaches this fallback.
+      const existing = parseFetchHealth(await getRedis().get<unknown>(key));
+      if (
+        existing &&
+        (parsed.data.attempted_at < existing.attempted_at ||
+          (parsed.data.attempted_at === existing.attempted_at &&
+            parsed.data.observed_at <= existing.observed_at))
+      ) {
+        return;
+      }
       await getRedis().set(key, parsed.data, { ex: HEALTH_TTL_SECONDS });
     }
   } catch {

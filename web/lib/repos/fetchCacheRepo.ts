@@ -12,19 +12,75 @@
  */
 
 import { createHash } from 'node:crypto';
+import { stringify } from 'yaml';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
 import { SubscriptionTrafficSchema, type SubscriptionTraffic } from '@/schemas/subscription';
 
 export interface FetchCacheEntry {
-  /** Stored verbatim — the Clash provider YAML we normalised on the prior fetch. */
+  /**
+   * In-value format discriminator (never bumps FETCH_CACHE_EPOCH):
+   *   - omitted / 1: legacy provider-YAML string (`content`)
+   *   - 2: structured JSON proxy array (`proxies`), with `content` materialized
+   *     lazily on access so hot object-pipeline reads skip `yaml.parse` and
+   *     `yaml.stringify` while legacy YAML consumers still work seamlessly.
+   */
+  v?: 1 | 2;
+  /** Stored verbatim on v1; lazily serialized Clash provider YAML on v2. */
   content: string;
+  /** Structured parsed proxy objects (present on v2 entries). */
+  proxies?: Record<string, unknown>[];
   /** Traffic and expiry parsed during the previous fetch. */
   traffic?: SubscriptionTraffic;
   /** When the original fetch landed, ms epoch. */
   fetched_at: number;
   /** Number of proxies parsed at fetch time; surfaced in status badges. */
   proxy_count: number;
+}
+
+export type FetchCacheWriteEntry =
+  | FetchCacheEntry
+  | {
+      v: 2;
+      proxies: Record<string, unknown>[];
+      content?: string;
+      traffic?: SubscriptionTraffic;
+      fetched_at: number;
+      proxy_count: number;
+    };
+
+/**
+ * Construct a v2 structured FetchCacheEntry whose `content` YAML view is
+ * materialized lazily (non-enumerable getter) so JSON serialization and hot
+ * object-pipeline paths never pay for `yaml.stringify()`.
+ */
+export function createFetchCacheEntryV2(
+  proxies: Record<string, unknown>[],
+  meta: {
+    fetched_at: number;
+    proxy_count: number;
+    traffic?: SubscriptionTraffic;
+    getYaml?: () => string;
+  },
+): FetchCacheEntry {
+  let lazyContent: string | undefined;
+  const entry = {
+    v: 2 as const,
+    proxies,
+    fetched_at: meta.fetched_at,
+    proxy_count: meta.proxy_count,
+    ...(meta.traffic !== undefined ? { traffic: meta.traffic } : {}),
+  } as FetchCacheEntry;
+  Object.defineProperty(entry, 'content', {
+    get(): string {
+      return (lazyContent ??= meta.getYaml
+        ? meta.getYaml()
+        : stringify({ proxies }, { lineWidth: 0 }));
+    },
+    enumerable: false,
+    configurable: true,
+  });
+  return entry;
 }
 
 export interface CacheKeyParts {
@@ -96,7 +152,6 @@ export async function getFetchCache(cacheKey: string): Promise<FetchCacheEntry |
 function parseFetchCacheEntry(value: unknown): FetchCacheEntry | null {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return null;
   const candidate = value as Record<string, unknown>;
-  if (typeof candidate.content !== 'string') return null;
   if (
     typeof candidate.fetched_at !== 'number' ||
     !Number.isSafeInteger(candidate.fetched_at) ||
@@ -117,6 +172,20 @@ function parseFetchCacheEntry(value: unknown): FetchCacheEntry | null {
       ? undefined
       : SubscriptionTrafficSchema.safeParse(candidate.traffic);
   if (traffic !== undefined && !traffic.success) return null;
+
+  if (candidate.v === 2) {
+    if (!Array.isArray(candidate.proxies)) return null;
+    const storedContent = typeof candidate.content === 'string' ? candidate.content : undefined;
+    return createFetchCacheEntryV2(candidate.proxies as Record<string, unknown>[], {
+      fetched_at: candidate.fetched_at,
+      proxy_count: candidate.proxy_count,
+      traffic: traffic?.data,
+      getYaml: storedContent !== undefined ? () => storedContent : undefined,
+    });
+  }
+
+  if (candidate.v !== undefined && candidate.v !== 1) return null;
+  if (typeof candidate.content !== 'string') return null;
   return {
     content: candidate.content,
     fetched_at: candidate.fetched_at,
@@ -127,11 +196,26 @@ function parseFetchCacheEntry(value: unknown): FetchCacheEntry | null {
 
 export async function setFetchCache(
   cacheKey: string,
-  entry: FetchCacheEntry,
+  entry: FetchCacheWriteEntry,
   ttlMs: number,
 ): Promise<void> {
   const ttlSeconds = Math.max(1, Math.ceil(ttlMs / 1000));
-  await getRedis().set(REDIS_KEYS.fetchCache(cacheKey), entry, { ex: ttlSeconds });
+  const payload =
+    entry.v === 2 && Array.isArray(entry.proxies)
+      ? {
+          v: 2 as const,
+          proxies: entry.proxies,
+          ...(entry.traffic !== undefined ? { traffic: entry.traffic } : {}),
+          fetched_at: entry.fetched_at,
+          proxy_count: entry.proxy_count,
+        }
+      : {
+          content: entry.content,
+          ...(entry.traffic !== undefined ? { traffic: entry.traffic } : {}),
+          fetched_at: entry.fetched_at,
+          proxy_count: entry.proxy_count,
+        };
+  await getRedis().set(REDIS_KEYS.fetchCache(cacheKey), payload, { ex: ttlSeconds });
 }
 
 export async function deleteFetchCache(cacheKey: string): Promise<void> {

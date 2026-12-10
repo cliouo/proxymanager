@@ -8,6 +8,7 @@ import { deriveSubToken } from '@/lib/auth';
 import { createHash } from 'node:crypto';
 import { buildDeviceConfig } from '@/lib/engine/devicePatch';
 import { resolveConfig, type ResolveResult } from '@/lib/engine/resolve';
+import type { DeferFn } from '@/lib/http/defer';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
@@ -20,6 +21,7 @@ import { listProxyGroupTemplates } from '@/lib/repos/proxyGroupTemplatesRepo';
 import { listRules } from '@/lib/repos/rulesRepo';
 import { listRuleSets } from '@/lib/repos/ruleSetsRepo';
 import { listSubscriptions, type SubscriptionFilter } from '@/lib/repos/subscriptionsRepo';
+import { resolveSubscriptionProxies } from '@/lib/services/subscriptionFetcher';
 import type { Profile } from '@/schemas/profile';
 
 /**
@@ -76,6 +78,8 @@ export interface RenderProfileOptions {
   noCache?: boolean;
   /** Public distribution records fetch health; previews opt out. */
   recordFetchHealth?: boolean;
+  /** Optional route-injected defer callback for advisory post-response work. */
+  defer?: DeferFn;
   missingBaseError?: () => ProblemDetailsError;
 }
 
@@ -246,6 +250,12 @@ async function renderProfileSnapshot(
     // P-FFP v1: health is recorded only by real serving attempts; preview/
     // preflight callers disable it at this boundary.
     recordFetchHealth: opts.recordFetchHealth !== false,
+    ...(opts.defer
+      ? {
+          subscriptionResolver: (sub, resolveOpts) =>
+            resolveSubscriptionProxies(sub, { ...resolveOpts, defer: opts.defer }),
+        }
+      : {}),
     collections,
     // Profile binding — which subscription(s) this profile injects.
     boundSource: profileRecord.source,
