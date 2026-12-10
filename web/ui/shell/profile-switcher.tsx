@@ -14,7 +14,8 @@ import {
 } from '@ui-sdk/react/command';
 import { Check, ChevronsUpDown, LayoutTemplate, Plus, Settings2 } from 'lucide-react';
 import { useProfiles, usePools, useSources } from '@/ui/data/hooks';
-import type { Profile } from '@/ui/data/types';
+import { useCachedQueryData } from '@/ui/data/query';
+import type { Collection, Profile, SubscriptionAdminView } from '@/ui/data/types';
 import { navigateWithGuard } from '@/ui/features/groups/guard';
 import { cn } from '@/ui/lib/cn';
 import { Monogram, Popover } from '@/ui/primitives';
@@ -25,17 +26,33 @@ export function profileTitle(profile: Profile): string {
   return profile.display_name?.trim() || profile.name;
 }
 
-export function useSourceLabel(profile: Profile | null): string {
-  const { data: sources } = useSources();
-  const { data: pools } = usePools();
+export function useSourceLabel(profile: Profile | null, options?: { allowFetch?: boolean }): string {
+  const sourceLabels = useCachedQueryData<Record<string, string>>('source-labels');
+  const cachedSources = useCachedQueryData<SubscriptionAdminView[]>('sources');
+  const cachedPools = useCachedQueryData<Collection[]>('pools');
+  const source = profile?.source;
+  const cachedLabel = profile ? sourceLabels?.[profile.id] : undefined;
+  const allowFetch = options?.allowFetch ?? false;
+  const needSources =
+    allowFetch &&
+    !cachedLabel &&
+    source?.type === 'subscription' &&
+    !cachedSources?.some((s) => s.id === source.id);
+  const needPools =
+    allowFetch &&
+    !cachedLabel &&
+    source?.type === 'collection' &&
+    !cachedPools?.some((p) => p.id === source.id);
+  const { data: fetchedSources } = useSources(needSources);
+  const { data: fetchedPools } = usePools(needPools);
   if (!profile) return '';
-  const source = profile.source;
+  if (cachedLabel) return cachedLabel;
   if (!source || source.type === 'none') return '未绑定节点来源';
   if (source.type === 'subscription') {
-    const sub = sources?.find((s) => s.id === source.id);
+    const sub = (cachedSources ?? fetchedSources)?.find((s) => s.id === source.id);
     return sub ? `订阅 · ${sub.display_name || sub.name}` : '订阅源';
   }
-  const pool = pools?.find((p) => p.id === source.id);
+  const pool = (cachedPools ?? fetchedPools)?.find((p) => p.id === source.id);
   return pool ? `聚合 · ${pool.name}` : '聚合订阅';
 }
 

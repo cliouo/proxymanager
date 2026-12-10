@@ -3,7 +3,6 @@
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import { usePathname, useRouter, useSearchParams } from 'next/navigation';
 import { Button as UiButton } from '@ui-sdk/react/button';
-import { AnimatePresence, motion } from 'motion/react';
 import {
   closestCenter,
   DndContext,
@@ -57,6 +56,22 @@ import { RuleRow } from './rule-row';
 import { RuleSheet } from './rule-sheet';
 import { afterRuleWrite, fetchRuleBook, patchBookLocally, ruleApi, useRuleBook, type RuleBook } from './use-rule-book';
 
+const VIRTUALIZE_THRESHOLD = 300;
+const VIRTUALIZE_DISABLE_KEY = 'pm.disable-rules-virtualization';
+const ESTIMATED_ROW_HEIGHT = 48;
+const ESTIMATED_SECTION_HEADER_HEIGHT = 32;
+const ESTIMATED_SECTION_GAP = 20;
+const VIRTUALIZE_OVERSCAN_ROWS = 10;
+
+function isVirtualizationDisabled(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage.getItem(VIRTUALIZE_DISABLE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 const DND_A11Y = {
   screenReaderInstructions: {
     draggable: '按空格键拿起规则，用上下方向键移动，再按空格键放下；按 Esc 取消。',
@@ -102,6 +117,12 @@ export function RulesPage() {
   const [testerOpen, setTesterOpen] = useState(false);
   const [flash, setFlash] = useState<string | null>(null);
   const [batchBusy, setBatchBusy] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const listContainerRef = useRef<HTMLDivElement>(null);
+  const [viewport, setViewport] = useState<{ scrollOffset: number; height: number }>(() => ({
+    scrollOffset: 0,
+    height: typeof window !== 'undefined' && window.innerHeight > 0 ? window.innerHeight : 768,
+  }));
 
   const setParams = useCallback(
     (patch: Record<string, string | null>) => {
@@ -196,6 +217,58 @@ export function RulesPage() {
     () => [...sections.flatMap((s) => s.rules), ...(visibleTerminus ? [visibleTerminus] : [])],
     [sections, visibleTerminus],
   );
+  const shouldVirtualize =
+    flatVisible.length > VIRTUALIZE_THRESHOLD && !isDragging && !isVirtualizationDisabled();
+
+  const sectionLayout = useMemo(() => {
+    const map = new Map<string, { startY: number; rulesStartY: number }>();
+    let y = 0;
+    for (const section of sections) {
+      const rulesStartY = y + ESTIMATED_SECTION_HEADER_HEIGHT;
+      map.set(section.anchor, { startY: y, rulesStartY });
+      const rowsHeight = section.rules.length > 0 ? section.rules.length * ESTIMATED_ROW_HEIGHT : 36;
+      y = rulesStartY + rowsHeight + ESTIMATED_SECTION_GAP;
+    }
+    return map;
+  }, [sections]);
+
+  useEffect(() => {
+    if (!shouldVirtualize || typeof window === 'undefined') return;
+    const scrollEl = document.getElementById('scroll-root');
+    let rafId: number | null = null;
+    const measure = () => {
+      rafId = null;
+      const container = listContainerRef.current;
+      const height = (scrollEl?.clientHeight || 0) > 0 ? scrollEl!.clientHeight : window.innerHeight || 768;
+      let scrollOffset = scrollEl ? scrollEl.scrollTop : window.scrollY || 0;
+      if (container) {
+        const rect = container.getBoundingClientRect();
+        const containerTop = scrollEl ? rect.top - scrollEl.getBoundingClientRect().top : rect.top;
+        // Prefer geometry when layout exists; fall back to raw scrollTop in headless/jsdom environments.
+        if (rect.height > 0 || containerTop < 0) {
+          scrollOffset = Math.max(0, -containerTop);
+        }
+      }
+      setViewport((prev) =>
+        Math.abs(prev.scrollOffset - scrollOffset) < ESTIMATED_ROW_HEIGHT && prev.height === height
+          ? prev
+          : { scrollOffset, height },
+      );
+    };
+    const scheduleMeasure = () => {
+      if (rafId !== null) return;
+      rafId = window.requestAnimationFrame(measure);
+    };
+    measure();
+    const target: EventTarget = scrollEl ?? window;
+    target.addEventListener('scroll', scheduleMeasure, { passive: true });
+    window.addEventListener('resize', scheduleMeasure, { passive: true });
+    return () => {
+      if (rafId !== null) window.cancelAnimationFrame(rafId);
+      target.removeEventListener('scroll', scheduleMeasure);
+      window.removeEventListener('resize', scheduleMeasure);
+    };
+  }, [shouldVirtualize]);
 
   /* policy chips */
   const policyCounts = useMemo(() => {
@@ -429,6 +502,22 @@ export function RulesPage() {
         setParams({ policy: null, type: null, status: null, q: null });
       }
       setFlash(ruleId);
+      if (shouldVirtualize) {
+        for (const section of sections) {
+          const idx = section.rules.findIndex((r) => r.id === ruleId);
+          if (idx >= 0) {
+            const layout = sectionLayout.get(section.anchor);
+            if (layout) {
+              const targetY = Math.max(0, layout.rulesStartY + idx * ESTIMATED_ROW_HEIGHT - viewport.height / 2);
+              const scrollEl = document.getElementById('scroll-root');
+              if (scrollEl) scrollEl.scrollTop = targetY;
+              else window.scrollTo(0, targetY);
+              setViewport((prev) => ({ ...prev, scrollOffset: targetY }));
+            }
+            break;
+          }
+        }
+      }
       // The row may not exist yet (right after creating it) — wait for it to render.
       let tries = 0;
       const seek = () => {
@@ -443,7 +532,7 @@ export function RulesPage() {
         setFlash((current) => (current === ruleId ? null : current));
       }, 3200);
     },
-    [clearRevealTimers, hasFilters, setParams],
+    [clearRevealTimers, hasFilters, setParams, shouldVirtualize, sections, sectionLayout, viewport.height],
   );
 
   const copyAll = async () => {
@@ -507,13 +596,9 @@ export function RulesPage() {
           onCreated={(rule) => reveal(rule.id)}
         />
 
-        <AnimatePresence initial={false}>
-          {testerOpen && (
-            <motion.div initial={{ opacity: 0, height: 0 }} animate={{ opacity: 1, height: 'auto' }} exit={{ opacity: 0, height: 0 }}>
-              <RouteTester ordered={enabledOrdered} ruleSets={ruleSets.data} onReveal={reveal} onClose={() => setTesterOpen(false)} />
-            </motion.div>
-          )}
-        </AnimatePresence>
+        {testerOpen && (
+          <RouteTester ordered={enabledOrdered} ruleSets={ruleSets.data} onReveal={reveal} onClose={() => setTesterOpen(false)} />
+        )}
 
         {/* filter bar */}
         <div className="sticky top-0 z-20 -mx-2 flex flex-col gap-2 bg-panel/92 px-2 py-2 backdrop-blur-md">
@@ -605,43 +690,93 @@ export function RulesPage() {
             summary={hasFilters ? `显示 ${flatVisible.length} / ${total} 条规则` : `共 ${total} 条规则（${enabledOrdered.length} 条生效）`}
             items={dataViewItems}
           >
-            <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd} accessibility={DND_A11Y}>
-            <div className="flex flex-col gap-5">
-              {sections.map((section) => (
-                <section key={section.anchor} aria-label={`锚点 ${section.anchor}`}>
-                  <SectionHeader section={section} total={orderedCounts.get(section.anchor) ?? 0} />
-                  {section.rules.length === 0 ? (
-                    <p className="ml-8 rounded-lg border border-dashed border-line px-3 py-2 text-xs text-ink-3">这个锚点下还没有规则</p>
-                  ) : (
-                    <SortableContext items={sectionRuleIds.get(section.anchor) ?? []} strategy={verticalListSortingStrategy}>
-                      <ol>
-                        {section.rules.map((rule, index) => (
-                          <RuleRow
-                            key={rule.id}
-                            rule={rule}
-                            position={section.known ? (positions.get(rule.id) ?? null) : null}
-                            color={color(rule.policy)}
-                            first={index === 0}
-                            last={index === section.rules.length - 1}
-                            selected={selected.has(rule.id)}
-                            selecting={selecting}
-                            flash={flash === rule.id}
-                            draggable={draggable && section.known}
-                            canMoveUp={index > 0}
-                            canMoveDown={index < section.rules.length - 1}
-                            onSelect={toggleSelect}
-                            onOpen={setEditing}
-                            onToggle={onToggle}
-                            onMove={onMove}
-                            onDelete={onDelete}
-                            onDuplicate={onDuplicate}
-                          />
-                        ))}
-                      </ol>
-                    </SortableContext>
-                  )}
-                </section>
-              ))}
+            <DndContext
+              sensors={sensors}
+              collisionDetection={closestCenter}
+              onDragStart={() => setIsDragging(true)}
+              onDragEnd={(event) => {
+                setIsDragging(false);
+                onDragEnd(event);
+              }}
+              onDragCancel={() => setIsDragging(false)}
+              accessibility={DND_A11Y}
+            >
+            <div ref={listContainerRef} data-virtualized={shouldVirtualize ? 'true' : undefined} className="flex flex-col gap-5">
+              {sections.map((section) => {
+                let startIndex = 0;
+                let endIndex = section.rules.length;
+                let topPad = 0;
+                let bottomPad = 0;
+                if (shouldVirtualize && section.rules.length > 0) {
+                  const layout = sectionLayout.get(section.anchor);
+                  const rulesStartY = layout?.rulesStartY ?? 0;
+                  const overscanPx = VIRTUALIZE_OVERSCAN_ROWS * ESTIMATED_ROW_HEIGHT;
+                  const windowTop = Math.max(0, viewport.scrollOffset - overscanPx);
+                  const windowBottom = viewport.scrollOffset + viewport.height + overscanPx;
+                  startIndex = Math.max(0, Math.floor((windowTop - rulesStartY) / ESTIMATED_ROW_HEIGHT));
+                  endIndex = Math.min(section.rules.length, Math.ceil((windowBottom - rulesStartY) / ESTIMATED_ROW_HEIGHT));
+                  if (startIndex > endIndex) {
+                    startIndex = 0;
+                    endIndex = 0;
+                  }
+                  topPad = startIndex * ESTIMATED_ROW_HEIGHT;
+                  bottomPad = Math.max(0, (section.rules.length - endIndex) * ESTIMATED_ROW_HEIGHT);
+                }
+                const visibleRules =
+                  shouldVirtualize && (startIndex > 0 || endIndex < section.rules.length)
+                    ? section.rules.slice(startIndex, endIndex)
+                    : section.rules;
+                const sortableIds = shouldVirtualize
+                  ? visibleRules.map((r) => r.id)
+                  : (sectionRuleIds.get(section.anchor) ?? []);
+                return (
+                  <section key={section.anchor} aria-label={`锚点 ${section.anchor}`}>
+                    <SectionHeader section={section} total={orderedCounts.get(section.anchor) ?? 0} />
+                    {section.rules.length === 0 ? (
+                      <p className="ml-8 rounded-lg border border-dashed border-line px-3 py-2 text-xs text-ink-3">这个锚点下还没有规则</p>
+                    ) : (
+                      <SortableContext items={sortableIds} strategy={verticalListSortingStrategy}>
+                        <ol
+                          style={
+                            shouldVirtualize
+                              ? {
+                                  paddingTop: topPad > 0 ? topPad : undefined,
+                                  paddingBottom: bottomPad > 0 ? bottomPad : undefined,
+                                }
+                              : undefined
+                          }
+                        >
+                          {visibleRules.map((rule, sliceIndex) => {
+                            const index = startIndex + sliceIndex;
+                            return (
+                              <RuleRow
+                                key={rule.id}
+                                rule={rule}
+                                position={section.known ? (positions.get(rule.id) ?? null) : null}
+                                color={color(rule.policy)}
+                                first={index === 0}
+                                last={index === section.rules.length - 1}
+                                selected={selected.has(rule.id)}
+                                selecting={selecting}
+                                flash={flash === rule.id}
+                                draggable={draggable && section.known}
+                                canMoveUp={index > 0}
+                                canMoveDown={index < section.rules.length - 1}
+                                onSelect={toggleSelect}
+                                onOpen={setEditing}
+                                onToggle={onToggle}
+                                onMove={onMove}
+                                onDelete={onDelete}
+                                onDuplicate={onDuplicate}
+                              />
+                            );
+                          })}
+                        </ol>
+                      </SortableContext>
+                    )}
+                  </section>
+                );
+              })}
               {visibleTerminus ? (
                 <Terminus rule={visibleTerminus} color={color(visibleTerminus.policy)} position={positions.get(visibleTerminus.id) ?? null} onOpen={setEditing} flash={flash === visibleTerminus.id} />
               ) : !hasFilters && !terminus ? (
@@ -657,15 +792,9 @@ export function RulesPage() {
       </div>
 
       {/* batch bar */}
-      <AnimatePresence>
-        {selecting && (
-          <motion.div
-            initial={{ opacity: 0, y: 16 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: 16 }}
-            className="pointer-events-none sticky bottom-4 z-30 mt-6 flex justify-center"
-          >
-            <div className="pointer-events-auto flex flex-wrap items-center gap-1 rounded-xl border border-line bg-surface p-1.5 pl-4 shadow-lg">
+      {selecting && (
+        <div className="pointer-events-none sticky bottom-4 z-30 mt-6 flex justify-center animate-rise">
+          <div className="pointer-events-auto flex flex-wrap items-center gap-1 rounded-xl border border-line bg-surface p-1.5 pl-4 shadow-lg">
               <span className="mr-2 text-[13px] text-ink-2">
                 已选 <span className="tnum font-semibold text-ink">{selected.size}</span> 条
               </span>
@@ -722,9 +851,8 @@ export function RulesPage() {
                 <Button size="sm" variant="ghost" iconOnly icon={X} aria-label="取消选择" onClick={() => setSelected(new Set())} />
               </Tooltip>
             </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+          </div>
+      )}
 
       <RuleSheet
         rule={editing}

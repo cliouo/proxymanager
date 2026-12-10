@@ -9,11 +9,23 @@ import type { Rule, RuleSet, RuleSetListItem } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
 import { Badge, Button, Input, Spinner } from '@/ui/primitives';
 import { BUILTIN_LABEL, isBuiltinPolicy, PolicyChip } from '@/ui/viz/lines';
-import { evaluateRuleSetContent, evaluateWithOptions, parseProbe, ruleText, type MatchVerdict, type Probe } from './rule-model';
+import {
+  evaluateParsedRuleSet,
+  evaluateWithOptions,
+  parseProbe,
+  parseRuleSetContent,
+  ruleText,
+  type MatchVerdict,
+  type ParsedRuleSet,
+  type Probe,
+} from './rule-model';
 
 const EXAMPLES = ['google.com', 'chat.openai.com', 'www.bilibili.com', 'api.telegram.org', '1.1.1.1'];
 
-type SetState = { status: 'loading' } | { status: 'ready'; content: string; behavior?: string } | { status: 'error' };
+type SetState =
+  | { status: 'loading' }
+  | { status: 'ready'; content: string; behavior?: string; parsed: ParsedRuleSet }
+  | { status: 'error' };
 
 interface Step {
   rule: Rule;
@@ -77,14 +89,18 @@ export function RouteTester({
   const probe = useMemo(() => parseProbe(input), [input]);
   const setByName = useMemo(() => new Map((ruleSets ?? []).map((s) => [s.name, s])), [ruleSets]);
 
-  // Lazily load hosted rule-set bodies that the probe has to pass through.
+  // Lazily load hosted rule-set bodies that the probe has to pass through (deduplicated by set name).
   useEffect(() => {
     if (!probe) return;
-    const needed = ordered
-      .filter((r) => r.type === 'RULE-SET')
-      .map((r) => setByName.get(r.value))
-      .filter((s): s is RuleSetListItem => !!s && (s.source ?? 'local') === 'local' && !sets[s.name]);
-    if (needed.length === 0) return;
+    const neededByName = new Map<string, RuleSetListItem>();
+    for (const rule of ordered) {
+      if (rule.type !== 'RULE-SET') continue;
+      const set = setByName.get(rule.value);
+      if (!set || (set.source ?? 'local') !== 'local' || sets[set.name] || neededByName.has(set.name)) continue;
+      neededByName.set(set.name, set);
+    }
+    if (neededByName.size === 0) return;
+    const needed = [...neededByName.values()];
     setSets((current) => {
       const next = { ...current };
       for (const s of needed) next[s.name] = { status: 'loading' };
@@ -93,7 +109,11 @@ export function RouteTester({
     for (const s of needed) {
       api
         .get<RuleSet>(`/rule-sets/${s.id}`)
-        .then((full) => setSets((c) => ({ ...c, [s.name]: { status: 'ready', content: full.content, behavior: full.behavior } })))
+        .then((full) => {
+          const behavior = full.behavior ?? s.behavior;
+          const parsed = parseRuleSetContent(full.content, behavior);
+          setSets((c) => ({ ...c, [s.name]: { status: 'ready', content: full.content, behavior, parsed } }));
+        })
         .catch(() => setSets((c) => ({ ...c, [s.name]: { status: 'error' } })));
     }
   }, [probe, ordered, setByName, sets]);
@@ -108,7 +128,7 @@ export function RouteTester({
       const state = set ? sets[set.name] : undefined;
       const verdict = evaluateWithOptions(rule, probe, () => {
         if (!set || (set.source ?? 'local') === 'remote' || !state || state.status !== 'ready') return 'unknown';
-        return evaluateRuleSetContent(state.content, state.behavior ?? set.behavior, probe);
+        return evaluateParsedRuleSet(state.parsed, probe);
       });
       const step: Step = {
         rule,

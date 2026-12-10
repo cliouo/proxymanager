@@ -16,7 +16,6 @@ export const fetchRuleBook = fetchUnifiedRuleBook;
 export function useRuleBook(profileId: string) {
   return useQuery<RuleBook>(bookKey(profileId), () => fetchRuleBook(profileId), {
     staleTime: 30_000,
-    conditional: false,
   });
 }
 

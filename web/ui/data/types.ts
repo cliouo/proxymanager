@@ -50,6 +50,8 @@ export type {
 import type {
   AuditEvent,
   Device,
+  Profile,
+  ProxyGroup,
   PublicDeviceFeatures,
   RuleSetMeta,
   SubscriptionFetchHealth,
@@ -57,6 +59,28 @@ import type {
 import type { RuleSummary } from '@/lib/services/ruleSummaryTypes';
 
 export type { RuleSummary };
+
+export interface WorkspaceFlowStats {
+  totalRules: number;
+  enabledRules: number;
+  disabledRules?: number;
+  byPolicy: Array<{ policy: string; count: number }>;
+  byType: Array<{ type: string; count: number }>;
+  left?: Array<{ id: string; label: string; sublabel?: string }>;
+  links?: Array<{ from: string; to: string; value: number }>;
+}
+
+export interface WorkspaceData {
+  configVersion: number;
+  profile: Profile;
+  profiles: Profile[];
+  sourceLabels: Record<string, string>;
+  dashboard: DashboardData;
+  proxyGroups: ProxyGroup[];
+  devices: PublicDevice[];
+  ruleSummary: RuleSummary;
+  flowStats: WorkspaceFlowStats;
+}
 
 /** Devices as served by the API: feature secrets replaced by `hasAuthKey`. */
 export type PublicDevice = Omit<Device, 'features'> & { features: PublicDeviceFeatures };

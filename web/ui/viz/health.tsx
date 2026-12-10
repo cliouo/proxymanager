@@ -1,6 +1,5 @@
 'use client';
 
-import { motion } from 'motion/react';
 import type { SubscriptionAdminView, SubscriptionFetchHealth, SubscriptionTraffic } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
 import { daysUntil, formatBytes, formatDate, relativeTime } from '@/ui/lib/format';
@@ -153,12 +152,9 @@ export function TrafficMeter({
       </div>
       {showBar && (
         <div className={cn('relative overflow-hidden rounded-full bg-surface-3', compact ? 'h-1' : 'h-1.5')}>
-          <motion.div
-            className="absolute inset-y-0 left-0 rounded-full"
-            style={{ background: barColor }}
-            initial={{ width: 0 }}
-            animate={{ width: `${Math.max(ratio * 100, 1.5)}%` }}
-            transition={{ type: 'spring', bounce: 0, duration: 0.9 }}
+          <div
+            className="absolute inset-y-0 left-0 rounded-full transition-[width] duration-500 ease-[var(--ease-out-expo)] motion-reduce:transition-none"
+            style={{ background: barColor, width: `${Math.max(ratio * 100, 1.5)}%` }}
           />
         </div>
       )}

@@ -1,9 +1,9 @@
 'use client';
 
 import { useCallback, useMemo } from 'react';
-import { api, request, type Query } from './api';
+import { api, ApiError, request, type Query } from './api';
 import { fetchGroupBook, fetchRuleBook, type GroupBook, type RuleBook } from './books';
-import { invalidate, useQuery, type QueryOptions, type QueryResult } from './query';
+import { invalidate, noteConfigVersion, setQueryData, useQuery, type QueryOptions, type QueryResult } from './query';
 import type {
   BaseData,
   ChainSummary,
@@ -27,12 +27,14 @@ import type {
   SourceUsage,
   SubscriptionAdminView,
   AssistantConfig,
+  WorkspaceData,
 } from './types';
 
 /* ─── keys ────────────────────────────────────────────────────────────── */
 
 export const keys = {
   profiles: 'profiles',
+  sourceLabels: 'source-labels',
   setup: 'setup',
   sources: 'sources',
   source: (id: string) => `source:${id}`,
@@ -129,6 +131,38 @@ export { fetchGroupBook, fetchRuleBook };
 
 export const groupBookKey = (profileId: string) => keys.scoped(profileId, 'groups-book');
 export const ruleBookKey = (profileId: string) => keys.scoped(profileId, 'rule-book');
+export const workspaceKey = (profileId: string) => keys.scoped(profileId, 'workspace');
+
+export async function fetchWorkspace(profileId: string): Promise<WorkspaceData | null> {
+  try {
+    const raw = await request<{ data?: WorkspaceData } & Partial<WorkspaceData>>(
+      `/profiles/${encodeURIComponent(profileId)}/workspace`,
+    );
+    const data = (raw && typeof raw === 'object' && 'data' in raw && raw.data ? raw.data : raw) as WorkspaceData;
+    if (!data || typeof data !== 'object' || !data.dashboard) return null;
+    if (typeof data.configVersion === 'number' && data.configVersion > 0) {
+      noteConfigVersion(data.configVersion);
+    }
+    const targetId = data.profile?.id ?? profileId;
+    if (Array.isArray(data.profiles)) setQueryData(keys.profiles, data.profiles);
+    if (data.sourceLabels && typeof data.sourceLabels === 'object') {
+      setQueryData(keys.sourceLabels, data.sourceLabels);
+    }
+    setQueryData(keys.scoped(targetId, 'dashboard'), data.dashboard);
+    if (Array.isArray(data.proxyGroups)) {
+      setQueryData<GroupBook>(groupBookKey(targetId), {
+        groups: data.proxyGroups.slice().sort((a, b) => a.rank - b.rank),
+        version: data.configVersion ?? 0,
+      });
+    }
+    if (Array.isArray(data.devices)) setQueryData(keys.scoped(targetId, 'devices'), data.devices);
+    if (data.ruleSummary) setQueryData(keys.scoped(targetId, 'rule-summary'), data.ruleSummary);
+    return data;
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
 
 export const queries = {
   sources: (): QueryDescriptor<SubscriptionAdminView[]> => ({
@@ -160,6 +194,11 @@ export const queries = {
     key: keys.templates,
     fetcher: () => api.get<ProxyGroupTemplate[]>('/proxy-group-templates'),
     staleTime: 60_000,
+  }),
+  workspace: (pid: string): QueryDescriptor<WorkspaceData | null> => ({
+    key: workspaceKey(pid),
+    fetcher: () => fetchWorkspace(pid),
+    staleTime: 30_000,
   }),
   dashboard: (pid: string): QueryDescriptor<DashboardData> => ({
     key: keys.scoped(pid, 'dashboard'),
@@ -195,7 +234,6 @@ export const queries = {
     key: ruleBookKey(pid),
     fetcher: () => fetchRuleBook(pid),
     staleTime: 30_000,
-    conditional: false,
   }),
   ruleSets: (pid: string): QueryDescriptor<RuleSetListItem[]> => ({
     key: keys.scoped(pid, 'rule-sets'),
@@ -243,6 +281,10 @@ function useDescribed<T>(descriptor: QueryDescriptor<T> | null, options?: QueryO
 }
 
 const noFetch = () => Promise.reject(new Error('disabled query'));
+
+export function useWorkspace(profileId: string | null, options?: QueryOptions) {
+  return useDescribed(profileId ? queries.workspace(profileId) : null, options);
+}
 
 export function useDashboard(profileId: string | null, options?: QueryOptions) {
   return useDescribed(profileId ? queries.dashboard(profileId) : null, options);
@@ -400,11 +442,12 @@ export function refreshShared() {
     'pool-usage:',
     'rule-set:',
     keys.profiles,
+    keys.sourceLabels,
     keys.history,
     (key) => key.startsWith('p:'),
   );
 }
 
 export function refreshProfiles() {
-  invalidate(keys.profiles, keys.setup, keys.history);
+  invalidate(keys.profiles, keys.sourceLabels, keys.setup, keys.history);
 }

@@ -17,7 +17,6 @@ import {
 } from '@ui-sdk/react/select';
 import { Switch as UiSwitch, SwitchThumb } from '@ui-sdk/react/switch';
 import { Tabs as UiTabs, TabsList, TabsPanel as UiTabsPanel, TabsTab } from '@ui-sdk/react/tabs';
-import { motion } from 'motion/react';
 import { Check, ChevronDown, Minus } from 'lucide-react';
 import { cn } from '@/ui/lib/cn';
 
@@ -217,7 +216,6 @@ export function Tabs({
   children?: ReactNode;
   label?: string;
 }) {
-  const id = useId();
   return (
     <UiTabs
       value={value}
@@ -257,10 +255,9 @@ export function Tabs({
                 </span>
               )}
               {active && (
-                <motion.span
-                  layoutId={`tab-${id}`}
-                  className="absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-ink"
-                  transition={{ type: 'spring', bounce: 0.12, duration: 0.4 }}
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] rounded-full bg-ink animate-fade-in"
                 />
               )}
             </TabsTab>

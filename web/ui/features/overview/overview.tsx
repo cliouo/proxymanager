@@ -29,6 +29,7 @@ import {
   usePools,
   usePreview,
   useSources,
+  useWorkspace,
 } from '@/ui/data/hooks';
 import type { Collection, Profile, SubscriptionAdminView } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
@@ -58,7 +59,7 @@ import { HealthPill, sourceHealth, TrafficMeter, trafficOf } from '@/ui/viz/heal
 import { GROUP_TYPES, useLineColors } from '@/ui/viz/lines';
 import { countRegions, Flag } from '@/ui/viz/nodes';
 import { FlowMap } from '@/ui/viz/sankey';
-import { buildFlow } from './flow-data';
+import { buildFlow, buildFlowFromStats } from './flow-data';
 
 /* ─── helpers ────────────────────────────────────────────────────────── */
 
@@ -137,31 +138,49 @@ function Kpi({
 export function Overview() {
   const router = useRouter();
   const { profile, profileId, path } = useScope();
-  const dashboard = useDashboard(profileId);
+  const workspace = useWorkspace(profileId);
+  const fallback = workspace.data === null || Boolean(workspace.error);
+  const dashboardQuery = useDashboard(fallback ? profileId : null);
   const preview = usePreview(profile, { view: 'meta' });
-  const groups = useGroups(profileId);
-  const rules = useAllRules(profileId);
-  const devices = useDevices(profileId);
-  const sources = useSources();
-  const pools = usePools();
+  const groupsQuery = useGroups(fallback ? profileId : null);
+  const rulesQuery = useAllRules(fallback ? profileId : null);
+  const devicesQuery = useDevices(fallback ? profileId : null);
+  const hasSource = Boolean(profile.source && profile.source.type !== 'none');
+  const sources = useSources(hasSource);
+  const pools = usePools(profile.source?.type === 'collection');
   const { color } = useLineColors();
   const sourceLabel = useSourceLabel(profile);
   const { copied, copy } = useCopy();
 
-  const sortedGroups = useMemo(() => (groups.data ?? []).slice().sort((a, b) => a.rank - b.rank), [groups.data]);
-  const flow = useMemo(
-    () => (rules.data && groups.data ? buildFlow(rules.data, sortedGroups, color) : null),
-    [rules.data, groups.data, sortedGroups, color],
-  );
+  const dashboardData = workspace.data?.dashboard ?? dashboardQuery.data;
+  const groupsData = workspace.data?.proxyGroups ?? groupsQuery.data;
+  const devicesData = workspace.data?.devices ?? devicesQuery.data;
+  const devicesLoading = workspace.data ? false : fallback ? devicesQuery.isLoading : workspace.isLoading;
+  const flowStats = workspace.data?.flowStats;
+
+  const sortedGroups = useMemo(() => (groupsData ?? []).slice().sort((a, b) => a.rank - b.rank), [groupsData]);
+  const flow = useMemo(() => {
+    if (flowStats && groupsData) return buildFlowFromStats(flowStats, sortedGroups, color);
+    if (rulesQuery.data && groupsData) return buildFlow(rulesQuery.data, sortedGroups, color);
+    return null;
+  }, [flowStats, rulesQuery.data, groupsData, sortedGroups, color]);
   const supply = useMemo(() => profileSources(profile, sources.data, pools.data), [profile, sources.data, pools.data]);
   const nodeNames = useMemo(() => preview.data?.node_names ?? [], [preview.data]);
   const regions = useMemo(() => countRegions(nodeNames), [nodeNames]);
 
-  const counts = dashboard.data?.counts;
-  const breakdown = dashboard.data?.groupTypeBreakdown ?? {};
-  const activeRules = rules.data?.filter((r) => r.enabled !== false).length;
-  const disabledRules = rules.data ? rules.data.length - (activeRules ?? 0) : 0;
-  const subscriptionUrl = dashboard.data?.meta?.subscriptionUrl;
+  const counts = dashboardData?.counts;
+  const breakdown = dashboardData?.groupTypeBreakdown ?? {};
+  const totalRules = flowStats?.totalRules ?? rulesQuery.data?.length;
+  const activeRules = flowStats
+    ? flowStats.enabledRules
+    : rulesQuery.data?.filter((r) => r.enabled !== false).length;
+  const disabledRules = flowStats
+    ? (flowStats.disabledRules ?? Math.max(0, flowStats.totalRules - flowStats.enabledRules))
+    : rulesQuery.data
+      ? rulesQuery.data.length - (activeRules ?? 0)
+      : 0;
+  const rulesReady = flowStats !== undefined || rulesQuery.data !== undefined;
+  const subscriptionUrl = dashboardData?.meta?.subscriptionUrl;
   const isTemplate = profile.kind === 'template';
 
   const failing = supply.list.filter((s) => {
@@ -190,11 +209,11 @@ export function Overview() {
       },
       {
         value: 'rules',
-        label: `规则：启用 ${activeRules ?? 0}${disabledRules > 0 ? ` / 共 ${rules.data?.length}` : ''}（${counts?.anchors ?? 0} 个锚点）`,
+        label: `规则：启用 ${activeRules ?? 0}${disabledRules > 0 ? ` / 共 ${totalRules}` : ''}（${counts?.anchors ?? 0} 个锚点）`,
       },
       {
         value: 'devices',
-        label: `设备：${dashboard.data?.deviceCounts?.total ?? 0}${dashboard.data?.deviceCounts?.tailscale ? `（${dashboard.data.deviceCounts.tailscale} 台启用 Tailscale）` : ''}`,
+        label: `设备：${dashboardData?.deviceCounts?.total ?? 0}${dashboardData?.deviceCounts?.tailscale ? `（${dashboardData.deviceCounts.tailscale} 台启用 Tailscale）` : ''}`,
       },
     ];
     if (supply.mode === 'none') items.push({ value: 'alert:no-source', label: '提示：尚未绑定节点来源' });
@@ -222,8 +241,8 @@ export function Overview() {
     breakdownText,
     activeRules,
     disabledRules,
-    rules.data,
-    dashboard.data,
+    totalRules,
+    dashboardData,
     supply.mode,
     renderError,
     failing,
@@ -362,7 +381,7 @@ export function Overview() {
         {/* KPI strip */}
         <DataView
           label="配置总览状态"
-          summary={`${profileTitle(profile)} · ${preview.data ? `${preview.data.inlined_proxy_count} 节点` : '节点加载中'} · ${counts?.proxyGroups ?? 0} 策略组 · ${activeRules ?? 0} 规则 · ${dashboard.data?.deviceCounts.total ?? 0} 设备`}
+          summary={`${profileTitle(profile)} · ${preview.data ? `${preview.data.inlined_proxy_count} 节点` : '节点加载中'} · ${counts?.proxyGroups ?? 0} 策略组 · ${activeRules ?? 0} 规则 · ${dashboardData?.deviceCounts.total ?? 0} 设备`}
           items={overviewSummaryItems}
         >
           <Card className="grid animate-rise grid-cols-2 overflow-hidden @3xl/main:grid-cols-4 [&>*]:border-line @max-3xl/main:[&>*:nth-child(-n+2)]:border-b @max-3xl/main:[&>*:nth-child(odd)]:border-r @3xl/main:[&>*:not(:last-child)]:border-r">
@@ -393,11 +412,11 @@ export function Overview() {
           <Kpi
             label="规则"
             icon={ListTree}
-            loading={!rules.data}
+            loading={!rulesReady}
             value={
               <>
                 {activeRules ?? 0}
-                {disabledRules > 0 && <span className="text-[22px] text-ink-4"> / {rules.data?.length}</span>}
+                {disabledRules > 0 && <span className="text-[22px] text-ink-4"> / {totalRules}</span>}
               </>
             }
             sub={disabledRules > 0 ? `${disabledRules} 条已停用` : `${counts?.anchors ?? 0} 个插入位置`}
@@ -406,11 +425,11 @@ export function Overview() {
           <Kpi
             label="设备"
             icon={MonitorSmartphone}
-            loading={!dashboard.data}
-            value={dashboard.data?.deviceCounts.total ?? 0}
+            loading={!dashboardData}
+            value={dashboardData?.deviceCounts.total ?? 0}
             sub={
-              dashboard.data?.deviceCounts.tailscale
-                ? `${dashboard.data.deviceCounts.tailscale} 台启用 Tailscale`
+              dashboardData?.deviceCounts.tailscale
+                ? `${dashboardData.deviceCounts.tailscale} 台启用 Tailscale`
                 : '共享同一份配置'
             }
             href={path('devices')}
@@ -581,9 +600,9 @@ export function Overview() {
               }
             />
             <div className="flex flex-col divide-y divide-line border-t border-line">
-              {devices.isLoading ? (
+              {devicesLoading ? (
                 [...Array(3)].map((_, i) => <Skeleton key={i} className="mx-4 my-3 h-6" />)
-              ) : (devices.data ?? []).length === 0 ? (
+              ) : (devicesData ?? []).length === 0 ? (
                 <EmptyState
                   compact
                   icon={MonitorSmartphone}
@@ -596,7 +615,7 @@ export function Overview() {
                   }
                 />
               ) : (
-                devices.data!.map((device) => (
+                devicesData!.map((device) => (
                   <DeviceRow
                     key={device.id}
                     name={device.display_name || device.name}
@@ -621,17 +640,17 @@ export function Overview() {
               }
             />
             <div className="px-4 pb-4">
-              {!dashboard.data ? (
+              {!dashboardData ? (
                 <div className="flex flex-col gap-3">
                   {[...Array(4)].map((_, i) => (
                     <Skeleton key={i} className="h-5" />
                   ))}
                 </div>
-              ) : dashboard.data.recentEventSummaries.length === 0 ? (
+              ) : dashboardData.recentEventSummaries.length === 0 ? (
                 <p className="py-6 text-center text-xs text-ink-3">还没有操作记录</p>
               ) : (
                 <ol className="relative flex flex-col gap-3.5 before:absolute before:bottom-1 before:left-[11px] before:top-1 before:w-px before:bg-line">
-                  {dashboard.data.recentEventSummaries.map((event) => {
+                  {dashboardData.recentEventSummaries.map((event) => {
                     const Icon = opIcon(event.op);
                     return (
                       <li key={event.id} className="relative flex items-center gap-3">

@@ -2,7 +2,6 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button as UiButton } from '@ui-sdk/react/button';
-import { AnimatePresence, motion } from 'motion/react';
 import { Check, Copy } from 'lucide-react';
 import { cn } from '@/ui/lib/cn';
 import { appToaster } from './feedback';
@@ -54,31 +53,15 @@ export function useCopy(timeout = 1600) {
 export function CopyIcon({ copied, size = 14 }: { copied: boolean; size?: number }) {
   return (
     <span className="relative inline-flex" style={{ width: size, height: size }}>
-      <AnimatePresence initial={false} mode="popLayout">
-        {copied ? (
-          <motion.span
-            key="check"
-            initial={{ scale: 0.4, opacity: 0, rotate: -30 }}
-            animate={{ scale: 1, opacity: 1, rotate: 0 }}
-            exit={{ scale: 0.4, opacity: 0 }}
-            transition={{ type: 'spring', bounce: 0.5, duration: 0.35 }}
-            className="absolute inset-0 text-ok"
-          >
-            <Check size={size} strokeWidth={2.25} />
-          </motion.span>
-        ) : (
-          <motion.span
-            key="copy"
-            initial={{ scale: 0.6, opacity: 0 }}
-            animate={{ scale: 1, opacity: 1 }}
-            exit={{ scale: 0.6, opacity: 0 }}
-            transition={{ duration: 0.15 }}
-            className="absolute inset-0"
-          >
-            <Copy size={size} strokeWidth={1.75} />
-          </motion.span>
-        )}
-      </AnimatePresence>
+      {copied ? (
+        <span key="check" className="absolute inset-0 text-ok animate-pop">
+          <Check size={size} strokeWidth={2.25} />
+        </span>
+      ) : (
+        <span key="copy" className="absolute inset-0 animate-fade-in">
+          <Copy size={size} strokeWidth={1.75} />
+        </span>
+      )}
     </span>
   );
 }

@@ -335,7 +335,7 @@ function RouteStrip({ segments, muted }: { segments: ReturnType<typeof useProfil
 }
 
 function SourceLine({ profile }: { profile: Profile }) {
-  const label = useSourceLabel(profile);
+  const label = useSourceLabel(profile, { allowFetch: true });
   const unbound = !profile.source || profile.source.type === 'none';
   const Icon = unbound ? Unplug : RadioTower;
   return (

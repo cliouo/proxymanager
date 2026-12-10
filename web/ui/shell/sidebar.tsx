@@ -3,7 +3,6 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import { Button as UiButton } from '@ui-sdk/react/button';
-import { motion } from 'motion/react';
 import { useTheme } from 'next-themes';
 import { Monitor, Moon, PanelLeftClose, PanelLeftOpen, Search, Sparkles, Sun } from 'lucide-react';
 import type { Profile } from '@/ui/data/types';
@@ -61,10 +60,9 @@ function NavLink({
       )}
     >
       {active && (
-        <motion.span
-          layoutId="nav-active"
-          className="absolute inset-0 rounded-lg border border-line bg-surface shadow-sm"
-          transition={{ type: 'spring', bounce: 0.14, duration: 0.42 }}
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 rounded-lg border border-line bg-surface shadow-sm animate-fade-in"
         />
       )}
       <Icon

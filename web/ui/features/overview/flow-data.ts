@@ -1,4 +1,4 @@
-import type { ProxyGroup, Rule } from '@/ui/data/types';
+import type { ProxyGroup, Rule, WorkspaceFlowStats } from '@/ui/data/types';
 import type { FlowLink, FlowNode } from '@/ui/viz/sankey';
 import { BUILTIN_LABEL, isBuiltinPolicy } from '@/ui/viz/lines';
 
@@ -90,4 +90,48 @@ export function buildFlow(rules: Rule[], groups: ProxyGroup[], color: (policy: s
   });
 
   return { left, right, links, total: active.length };
+}
+
+/** Build Sankey flow data directly from server-precomputed `workspace.flowStats` (0 rule downloads). */
+export function buildFlowFromStats(
+  stats: WorkspaceFlowStats,
+  groups: ProxyGroup[],
+  color: (policy: string) => string,
+): FlowData {
+  const left: FlowNode[] = (stats.left ?? []).map((n) => ({
+    id: n.id,
+    label: n.label,
+    ...(n.sublabel ? { sublabel: n.sublabel } : {}),
+  }));
+  const links: FlowLink[] = (stats.links ?? []).map((l) => ({
+    from: l.from,
+    to: l.to,
+    value: l.value,
+  }));
+
+  const groupRank = new Map(groups.map((g) => [g.name, g.rank]));
+  const policySet = new Set<string>();
+  for (const link of links) policySet.add(link.to);
+  if (policySet.size === 0) {
+    for (const p of stats.byPolicy ?? []) {
+      if (p.count > 0) policySet.add(p.policy);
+    }
+  }
+  const right: FlowNode[] = [...policySet]
+    .sort((a, b) => {
+      const ra = groupRank.get(a);
+      const rb = groupRank.get(b);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return a.localeCompare(b);
+    })
+    .map((policy) => ({
+      id: policy,
+      label: policy,
+      color: color(policy),
+      sublabel: isBuiltinPolicy(policy) ? BUILTIN_LABEL[policy] : undefined,
+    }));
+
+  return { left, right, links, total: stats.enabledRules };
 }
