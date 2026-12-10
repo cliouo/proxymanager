@@ -16,11 +16,21 @@
  * 这两个都是既有校验入口，本文件不新写任何配置规则。
  */
 
-import { isNode, parseDocument, stringify } from 'yaml';
+import { Document, isMap, isNode, parseDocument, stringify } from 'yaml';
 import { ConfigValidationError } from '@/lib/config/errors';
-import { emitDeviceFeaturesYaml } from '@/lib/engine/deviceFeatures';
+import {
+  emitDeviceFeaturesOnDocument,
+  hasEnabledDeviceFeatures,
+} from '@/lib/engine/deviceFeatures';
 import { parseBaseDocument } from '@/lib/engine/parser';
-import { validateFinalRenderedConfig } from '@/lib/engine/resolve';
+import {
+  getCachedValidatedSharedConfigMetadata,
+  recordValidatedSharedConfigMetadata,
+  validateContextualRuleSetReferences,
+  validateFinalRenderedConfig,
+  validateFinalRenderedConfigWithMetadata,
+  type ValidatedSharedConfigMetadata,
+} from '@/lib/engine/resolve';
 import { DeviceFeaturesSchema, MAX_BASE_PATCH_BYTES, MAX_BASE_PATCH_DEPTH, type DeviceFeatures } from '@/schemas/device';
 
 /**
@@ -246,6 +256,25 @@ export function assertValidDevicePatch(
  * 合并语义仍是 {@link applyDevicePatch} 那一套 —— 顶层每个键各自算出合并后的值，
  * 再写回文档；`null` 直接删键。
  */
+function applyPatchEntriesToDocument(
+  doc: Document,
+  entries: Iterable<[string, unknown]>,
+): void {
+  for (const [key, value] of entries) {
+    if (value === null) {
+      doc.delete(key);
+      continue;
+    }
+    if (isPlainObject(value)) {
+      const existingNode = doc.get(key, true);
+      const current = isNode(existingNode) ? existingNode.toJS(doc) : existingNode;
+      doc.set(key, applyDevicePatch(isPlainObject(current) ? current : {}, value));
+      continue;
+    }
+    doc.set(key, value);
+  }
+}
+
 export function renderDevicePatchedYaml(
   sharedYaml: string,
   patch: PatchObject,
@@ -260,19 +289,7 @@ export function renderDevicePatchedYaml(
     );
   }
 
-  for (const [key, value] of Object.entries(patch)) {
-    if (value === null) {
-      doc.delete(key);
-      continue;
-    }
-    if (isPlainObject(value)) {
-      const existingNode = doc.get(key, true);
-      const current = isNode(existingNode) ? existingNode.toJS(doc) : existingNode;
-      doc.set(key, applyDevicePatch(isPlainObject(current) ? current : {}, value));
-      continue;
-    }
-    doc.set(key, value);
-  }
+  applyPatchEntriesToDocument(doc, Object.entries(patch));
 
   return doc.toString();
 }
@@ -295,6 +312,697 @@ export function redactRenderedYaml(content: string): string {
   return stringify(redactSensitive(root));
 }
 
+/* ─── Order-Independent Top-Level YAML Section Splitting ────────────── */
+
+export type TopLevelSegmentKind = 'unmanaged' | 'managed' | 'sub-rules';
+
+export interface TopLevelYamlSegment {
+  kind: TopLevelSegmentKind;
+  /** Top-level keys owned by this segment in source order. */
+  keys: string[];
+  /** Exact source slice from `sharedYaml`. */
+  raw: string;
+}
+
+export interface SplitSharedYamlResult {
+  segments: TopLevelYamlSegment[];
+  /** Trailing comments/blank lines after the last top-level section, if any. */
+  trailingTrivia: string;
+  /** Maps every top-level key in `sharedYaml` to its owning segment index. */
+  keyToSegmentIndex: ReadonlyMap<string, number>;
+  /** True if `sharedYaml` contains at least one managed or `sub-rules` section. */
+  hasManagedOrSubRules: boolean;
+}
+
+const TOP_LEVEL_PLAIN_KEY_RE = /^([A-Za-z_][A-Za-z0-9_.-]*):(?:[ \t](.*)|$)/;
+const TOP_LEVEL_DOUBLE_QUOTED_KEY_RE = /^"([A-Za-z0-9_.-]+)":(?:[ \t](.*)|$)/;
+const TOP_LEVEL_SINGLE_QUOTED_KEY_RE = /^'([A-Za-z0-9_.-]+)':(?:[ \t](.*)|$)/;
+const YAML_PLAIN_KEYWORD_KEYS = new Set(['true', 'false', 'null', 'yes', 'no', 'on', 'off']);
+const BLOCK_SCALAR_HEADER_RE = /^[|>](?:[+-]?[1-9]|[1-9][+-]|[+-])?(?:[ \t]+(?:#.*)?)?$/;
+const BLANK_OR_COMMENT_RE = /^[ \t]*(?:#.*)?$/;
+
+type LineScanOutcome = 'ok' | 'block-scalar' | 'unsafe';
+
+/**
+ * Scan one YAML content slice (either the inline value after a top-level key
+ * or an indented line after its leading spaces) to detect constructs that
+ * require full YAML AST parsing rather than section-level splitting:
+ *   - YAML anchors (`&name`), aliases (`*name`), explicit tags (`!tag`, `!!merge`)
+ *   - Merge keys (`<<:`)
+ *   - Unclosed quotes (`'`, `"`) or multiline flow collections (`[...]`, `{...}`)
+ *   - Ambiguous `- key: |` block scalars sharing a line with a sequence dash
+ *
+ * Conservative (fail-closed): any uncertain construct returns `'unsafe'`,
+ * causing `splitSharedYamlSections` to return `null` and fall back to the
+ * full `buildDeviceConfigFull` pipeline.
+ */
+function scanLineForUnsafeYaml(text: string, isTopLevelValue: boolean): LineScanOutcome {
+  let quote: "'" | '"' | null = null;
+  let flowDepth = 0;
+  let atNodeStart = true;
+  let sawBlockSeqDash = false;
+  let sawBlockMappingColon = false;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+
+    if (quote === "'") {
+      if (ch === "'") {
+        if (text[i + 1] === "'") {
+          i += 1;
+        } else {
+          quote = null;
+          atNodeStart = false;
+        }
+      }
+      continue;
+    }
+
+    if (quote === '"') {
+      if (ch === '\\') {
+        i += 1;
+        if (i >= text.length) return 'unsafe';
+      } else if (ch === '"') {
+        quote = null;
+        atNodeStart = false;
+      }
+      continue;
+    }
+
+    // Comment starts at `#` when preceded by start-of-slice or whitespace.
+    if (ch === '#' && (i === 0 || text[i - 1] === ' ' || text[i - 1] === '\t')) {
+      break;
+    }
+
+    if (ch === ' ' || ch === '\t') {
+      continue;
+    }
+
+    if (atNodeStart) {
+      // Anchors, aliases, and explicit YAML tags (`!`, `!!merge`, `!<...>`)
+      // always fall back to the full YAML AST pipeline.
+      if (ch === '&' || ch === '*' || ch === '!') {
+        return 'unsafe';
+      }
+
+      // Merge key `<<:` (block or flow mapping).
+      if (ch === '<' && text[i + 1] === '<') {
+        let k = i + 2;
+        while (k < text.length && (text[k] === ' ' || text[k] === '\t')) k += 1;
+        if (
+          text[k] === ':' &&
+          (k + 1 === text.length ||
+            text[k + 1] === ' ' ||
+            text[k + 1] === '\t' ||
+            flowDepth > 0)
+        ) {
+          return 'unsafe';
+        }
+      }
+
+      // Opening quoted scalar.
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        atNodeStart = false;
+        continue;
+      }
+
+      // Block sequence indicator (`- ` or lone `-`) in block context.
+      if (
+        !isTopLevelValue &&
+        flowDepth === 0 &&
+        ch === '-' &&
+        (i + 1 === text.length || text[i + 1] === ' ' || text[i + 1] === '\t')
+      ) {
+        sawBlockSeqDash = true;
+        atNodeStart = true;
+        continue;
+      }
+
+      // Explicit mapping key indicator (`? `) in block context -> fallback.
+      if (
+        flowDepth === 0 &&
+        ch === '?' &&
+        (i + 1 === text.length || text[i + 1] === ' ' || text[i + 1] === '\t')
+      ) {
+        return 'unsafe';
+      }
+
+      // Block scalar header (`|`, `>`, `|-`, `|+`, `|2`, etc.).
+      if (flowDepth === 0 && (ch === '|' || ch === '>')) {
+        if (!BLOCK_SCALAR_HEADER_RE.test(text.slice(i))) {
+          return 'unsafe';
+        }
+        // `- key: |` on a single line shifts the mapping key's parent column
+        // past the line's leading indent; fall back cleanly rather than guess.
+        if (sawBlockSeqDash && sawBlockMappingColon) {
+          return 'unsafe';
+        }
+        return 'block-scalar';
+      }
+
+      // Opening flow collection (`[` or `{`).
+      if (ch === '[' || ch === '{') {
+        flowDepth += 1;
+        atNodeStart = true;
+        continue;
+      }
+    }
+
+    if (flowDepth > 0) {
+      if (ch === '[' || ch === '{') {
+        flowDepth += 1;
+        atNodeStart = true;
+        continue;
+      }
+      if (ch === ']' || ch === '}') {
+        flowDepth -= 1;
+        atNodeStart = false;
+        continue;
+      }
+      if (ch === ',' || ch === ':') {
+        atNodeStart = true;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        atNodeStart = false;
+        continue;
+      }
+      atNodeStart = false;
+      continue;
+    }
+
+    // Block context mapping colon (`: ` or `:\t` or `:` at EOL) begins a new value.
+    if (
+      ch === ':' &&
+      (i + 1 === text.length || text[i + 1] === ' ' || text[i + 1] === '\t')
+    ) {
+      sawBlockMappingColon = true;
+      atNodeStart = true;
+      continue;
+    }
+
+    atNodeStart = false;
+  }
+
+  if (quote !== null || flowDepth !== 0) {
+    return 'unsafe';
+  }
+  return 'ok';
+}
+
+function matchTopLevelKeyLine(line: string): { key: string; rest: string } | null {
+  const plain = TOP_LEVEL_PLAIN_KEY_RE.exec(line);
+  if (plain) {
+    if (YAML_PLAIN_KEYWORD_KEYS.has(plain[1].toLowerCase())) return null;
+    return { key: plain[1], rest: plain[2] ?? '' };
+  }
+  const dbl = TOP_LEVEL_DOUBLE_QUOTED_KEY_RE.exec(line);
+  if (dbl) return { key: dbl[1], rest: dbl[2] ?? '' };
+  const sgl = TOP_LEVEL_SINGLE_QUOTED_KEY_RE.exec(line);
+  if (sgl) return { key: sgl[1], rest: sgl[2] ?? '' };
+  return null;
+}
+
+const MAX_SPLIT_CACHE_ENTRIES = 4;
+const splitCacheRing: Array<{ yaml: string; result: SplitSharedYamlResult | null }> = [];
+
+/**
+ * Split a rendered YAML mapping into ordered contiguous top-level segments
+ * in O(lines) without running full `yaml.parseDocument` on thousands of
+ * managed proxies/rules.
+ *
+ * Adjacent non-managed keys are coalesced into single `'unmanaged'` segments
+ * while preserving exact section order (including non-managed keys appearing
+ * after `proxies`/`proxy-groups`/`rules`/`rule-providers`).
+ *
+ * Returns `null` whenever any anchor, alias, merge key, directive, document
+ * marker, flow root, multiline flow/quote, duplicate top-level key, CRLF, or
+ * unrecognized syntax is detected — signalling the caller to fall back to the
+ * full YAML AST pipeline.
+ */
+export function splitSharedYamlSections(sharedYaml: string): SplitSharedYamlResult | null {
+  for (let i = splitCacheRing.length - 1; i >= 0; i -= 1) {
+    if (splitCacheRing[i].yaml === sharedYaml) {
+      return splitCacheRing[i].result;
+    }
+  }
+  const result = computeSplitSharedYamlSections(sharedYaml);
+  if (splitCacheRing.length >= MAX_SPLIT_CACHE_ENTRIES) {
+    splitCacheRing.shift();
+  }
+  splitCacheRing.push({ yaml: sharedYaml, result });
+  return result;
+}
+
+function computeSplitSharedYamlSections(sharedYaml: string): SplitSharedYamlResult | null {
+  if (sharedYaml.length === 0 || sharedYaml.includes('\r')) return null;
+
+  interface RawSection {
+    key: string;
+    kind: TopLevelSegmentKind;
+    startOffset: number;
+    endOffset: number;
+  }
+
+  interface ActiveSection {
+    key: string;
+    kind: TopLevelSegmentKind;
+    startOffset: number;
+    lastContentEndOffset: number;
+    canHaveZeroIndentSeq: boolean;
+    inZeroIndentSeq: boolean;
+  }
+
+  const rawSections: RawSection[] = [];
+  const seenKeys = new Set<string>();
+  let blockScalarParentIndent: number | null = null;
+  let pendingTriviaStartOffset: number | null = null;
+  let current: ActiveSection | null = null;
+
+  let pos = 0;
+  const totalLen = sharedYaml.length;
+
+  while (pos < totalLen) {
+    const nlIdx = sharedYaml.indexOf('\n', pos);
+    const lineEnd = nlIdx === -1 ? totalLen : nlIdx;
+    const nextPos = nlIdx === -1 ? totalLen : nlIdx + 1;
+    const line = sharedYaml.slice(pos, lineEnd);
+
+    // 1. Inside an active block scalar (`|` / `>`): content lines more indented
+    //    than the parent key (and blank lines) belong verbatim to `current`.
+    if (blockScalarParentIndent !== null) {
+      let spaces = 0;
+      while (spaces < line.length && line[spaces] === ' ') spaces += 1;
+      if (spaces === line.length) {
+        // Purely whitespace/blank line stays inside the block scalar.
+        current!.lastContentEndOffset = nextPos;
+        pos = nextPos;
+        continue;
+      }
+      if (line[spaces] === '\t') {
+        // Tabs in blank line or indentation -> conservative fallback.
+        if (line.trim() === '') {
+          current!.lastContentEndOffset = nextPos;
+          pos = nextPos;
+          continue;
+        }
+        return null;
+      }
+      if (spaces > blockScalarParentIndent) {
+        current!.lastContentEndOffset = nextPos;
+        pos = nextPos;
+        continue;
+      }
+      // Indentation dropped back to or below parent -> block scalar ended.
+      blockScalarParentIndent = null;
+    }
+
+    // 2. Blank lines and comment-only lines go into pending trivia until we see
+    //    whether the next content line continues `current` or starts a new key.
+    let indent = 0;
+    while (indent < line.length && line[indent] === ' ') indent += 1;
+    if (indent === line.length || line[indent] === '#') {
+      if (pendingTriviaStartOffset === null) pendingTriviaStartOffset = pos;
+      pos = nextPos;
+      continue;
+    }
+    if (line[indent] === '\t') {
+      if (line.trim() === '') {
+        if (pendingTriviaStartOffset === null) pendingTriviaStartOffset = pos;
+        pos = nextPos;
+        continue;
+      }
+      return null;
+    }
+
+    // 3. Column-0 content line.
+    if (indent === 0) {
+      // Zero-indent block sequence directly under a block mapping key (valid YAML 1.2).
+      if (
+        line[0] === '-' &&
+        (line.length === 1 || line[1] === ' ' || line[1] === '\t')
+      ) {
+        if (current === null || !current.canHaveZeroIndentSeq) {
+          return null;
+        }
+        const scan = scanLineForUnsafeYaml(line, false);
+        if (scan === 'unsafe') return null;
+        pendingTriviaStartOffset = null;
+        current.inZeroIndentSeq = true;
+        current.lastContentEndOffset = nextPos;
+        if (scan === 'block-scalar') blockScalarParentIndent = 0;
+        pos = nextPos;
+        continue;
+      }
+
+      // Reject document markers (`---` / `...`), directives (`%`), flow roots,
+      // anchors/aliases/tags at column 0, and explicit keys (`?`).
+      if (
+        line === '---' ||
+        line.startsWith('--- ') ||
+        line.startsWith('---\t') ||
+        line === '...' ||
+        line.startsWith('... ') ||
+        line.startsWith('...\t')
+      ) {
+        return null;
+      }
+
+      const matched = matchTopLevelKeyLine(line);
+      if (!matched) return null;
+
+      const { key, rest } = matched;
+      if (seenKeys.has(key)) return null;
+      seenKeys.add(key);
+
+      const scan = scanLineForUnsafeYaml(rest, true);
+      if (scan === 'unsafe') return null;
+
+      if (current !== null) {
+        rawSections.push({
+          key: current.key,
+          kind: current.kind,
+          startOffset: current.startOffset,
+          endOffset: current.lastContentEndOffset,
+        });
+      }
+
+      const startOffset = pendingTriviaStartOffset ?? pos;
+      pendingTriviaStartOffset = null;
+      const kind: TopLevelSegmentKind = MANAGED_KEY_SET.has(key)
+        ? 'managed'
+        : key === 'sub-rules'
+          ? 'sub-rules'
+          : 'unmanaged';
+
+      current = {
+        key,
+        kind,
+        startOffset,
+        lastContentEndOffset: nextPos,
+        canHaveZeroIndentSeq: scan !== 'block-scalar' && BLANK_OR_COMMENT_RE.test(rest),
+        inZeroIndentSeq: false,
+      };
+      if (scan === 'block-scalar') blockScalarParentIndent = 0;
+      pos = nextPos;
+      continue;
+    }
+
+    // 4. Indented content line (`indent > 0`).
+    if (current === null) return null;
+    const scan = scanLineForUnsafeYaml(line.slice(indent), false);
+    if (scan === 'unsafe') return null;
+
+    pendingTriviaStartOffset = null;
+    current.lastContentEndOffset = nextPos;
+    if (!current.inZeroIndentSeq) {
+      current.canHaveZeroIndentSeq = false;
+    }
+    if (scan === 'block-scalar') {
+      blockScalarParentIndent = indent;
+    }
+    pos = nextPos;
+  }
+
+  if (current !== null) {
+    rawSections.push({
+      key: current.key,
+      kind: current.kind,
+      startOffset: current.startOffset,
+      endOffset: current.lastContentEndOffset,
+    });
+  }
+
+  if (rawSections.length === 0) return null;
+
+  const trailingTrivia =
+    pendingTriviaStartOffset !== null ? sharedYaml.slice(pendingTriviaStartOffset) : '';
+
+  // Coalesce adjacent `'unmanaged'` sections into single segments so comments
+  // and blank lines between adjacent non-managed keys stay in one AST.
+  const segments: TopLevelYamlSegment[] = [];
+  const segmentStartOffsets: number[] = [];
+  const keyToSegmentIndex = new Map<string, number>();
+  let hasManagedOrSubRules = false;
+
+  for (const sec of rawSections) {
+    if (sec.kind !== 'unmanaged') {
+      hasManagedOrSubRules = true;
+    }
+    const lastIdx = segments.length - 1;
+    const prev = lastIdx >= 0 ? segments[lastIdx] : undefined;
+    if (sec.kind === 'unmanaged' && prev && prev.kind === 'unmanaged') {
+      prev.raw = sharedYaml.slice(segmentStartOffsets[lastIdx], sec.endOffset);
+      prev.keys.push(sec.key);
+      keyToSegmentIndex.set(sec.key, lastIdx);
+    } else {
+      const idx = segments.length;
+      segments.push({
+        kind: sec.kind,
+        keys: [sec.key],
+        raw: sharedYaml.slice(sec.startOffset, sec.endOffset),
+      });
+      segmentStartOffsets.push(sec.startOffset);
+      keyToSegmentIndex.set(sec.key, idx);
+    }
+  }
+
+  return {
+    segments,
+    trailingTrivia,
+    keyToSegmentIndex,
+    hasManagedOrSubRules,
+  };
+}
+
+const EMPTY_SHARED_METADATA: ValidatedSharedConfigMetadata = {
+  ruleProviderBehaviors: new Map(),
+  ruleProviderNames: new Set(),
+  proxyNames: new Set(),
+  groupNames: new Set(),
+  providerNames: new Set(),
+};
+
+function appendYamlFragment(base: string, fragment: string): string {
+  if (fragment === '') return base;
+  if (base === '') return fragment;
+  if (!base.endsWith('\n') && !fragment.startsWith('\n')) {
+    return `${base}\n${fragment}`;
+  }
+  return `${base}${fragment}`;
+}
+
+function buildManagedAndSubRulesYaml(split: SplitSharedYamlResult): string {
+  let out = '';
+  for (const seg of split.segments) {
+    if (seg.kind !== 'unmanaged') {
+      out = appendYamlFragment(out, seg.raw);
+    }
+  }
+  return out;
+}
+
+function serializeNewKeysBlock(entries: ReadonlyArray<[string, unknown]>): string {
+  const doc = new Document({});
+  for (const [key, value] of entries) {
+    doc.set(key, value);
+  }
+  return doc.toString();
+}
+
+function validatePatchedHeader(
+  allPatchedUnmanagedYaml: string,
+  metadata: ValidatedSharedConfigMetadata,
+  deviceLabel: string,
+): void {
+  if (allPatchedUnmanagedYaml.trim() === '') {
+    return;
+  }
+
+  let parsedHeaderDoc: ReturnType<typeof parseBaseDocument>;
+  try {
+    parsedHeaderDoc = parseBaseDocument(allPatchedUnmanagedYaml);
+  } catch (error) {
+    throw patchIssue(
+      error instanceof ConfigValidationError ? error.issue.code : 'device_patch_structure_invalid',
+      `设备「${deviceLabel}」的补丁使配置结构非法：${
+        error instanceof Error ? error.message : '未知结构错误'
+      }`,
+      error instanceof ConfigValidationError ? error.issue.path : 'base_patch',
+    );
+  }
+
+  try {
+    const headerRoot = parsedHeaderDoc.toJSON() as Record<string, unknown>;
+    validateContextualRuleSetReferences(headerRoot, metadata.ruleProviderBehaviors);
+  } catch (error) {
+    throw patchIssue(
+      'device_patch_final_invalid',
+      `设备「${deviceLabel}」的补丁使最终配置校验失败：${
+        error instanceof Error ? error.message : '未知校验错误'
+      }`,
+      'base_patch',
+    );
+  }
+}
+
+/**
+ * Header-only fast path for `buildDeviceConfig`.
+ *
+ * Returns the patched, fully validated YAML string when eligible, or `null`
+ * whenever a guardrail requires falling back to `buildDeviceConfigFull`.
+ */
+function tryBuildDeviceConfigHeaderOnly(
+  sharedYaml: string,
+  patch: PatchObject,
+  deviceLabel: string,
+  features: DeviceFeatures,
+  options?: BuildDeviceConfigOptions,
+): string | null {
+  // Guardrail B5(b): Tailscale mutates managed sections (proxies, proxy-groups,
+  // rules) and may satisfy cross-section sub-rule references → full pipeline.
+  if (hasEnabledDeviceFeatures(features)) {
+    return null;
+  }
+
+  // Guardrail B5(b): `sub-rules` is not in MANAGED_PATCH_KEYS and participates
+  // in cross-section rule/policy/rule-set/DAG validation → full pipeline.
+  if (Object.hasOwn(patch, 'sub-rules')) {
+    return null;
+  }
+
+  // Guardrail B5(a)-(b): order-independent O(lines) split; returns `null` on
+  // anchors/aliases/merge keys/tags/multiline flow or quotes/duplicates/etc.
+  const split = splitSharedYamlSections(sharedYaml);
+  if (split === null) {
+    return null;
+  }
+
+  // Obtain validated managed-section metadata (either injected, cached by
+  // `validateFinalRenderedConfig` / previous device, or validated once now).
+  let metadata = options?.sharedMetadata ?? getCachedValidatedSharedConfigMetadata(sharedYaml);
+  if (!metadata) {
+    const managedYaml = buildManagedAndSubRulesYaml(split);
+    if (managedYaml === '') {
+      metadata = EMPTY_SHARED_METADATA;
+    } else {
+      try {
+        const managedDoc = parseBaseDocument(managedYaml);
+        metadata = validateFinalRenderedConfigWithMetadata(managedYaml, managedDoc);
+      } catch {
+        // Managed sections or untouched sub-rules failed validation: fall back
+        // to the full pipeline without caching so exact error precedence,
+        // code, message, and path match legacy `buildDeviceConfigFull` 100%.
+        return null;
+      }
+      recordValidatedSharedConfigMetadata(sharedYaml, metadata);
+    }
+  }
+
+  const patchEntries = Object.entries(patch);
+
+  // Fast empty-patch path: preserve `sharedYaml` byte-for-byte while still
+  // validating the unmanaged header structure & contextual rule-set refs.
+  if (patchEntries.length === 0) {
+    let allUnmanaged = '';
+    for (const seg of split.segments) {
+      if (seg.kind === 'unmanaged') {
+        allUnmanaged = appendYamlFragment(allUnmanaged, seg.raw);
+      }
+    }
+    validatePatchedHeader(allUnmanaged, metadata, deviceLabel);
+    return sharedYaml;
+  }
+
+  // Route each patch key either to its existing unmanaged segment (zero
+  // duplicate keys, original order preserved) or to new trailing keys.
+  const perSegmentEntries = new Map<number, Array<[string, unknown]>>();
+  const newKeysEntries: Array<[string, unknown]> = [];
+
+  for (const [key, value] of patchEntries) {
+    const segIdx = split.keyToSegmentIndex.get(key);
+    if (segIdx !== undefined) {
+      const seg = split.segments[segIdx];
+      if (seg.kind !== 'unmanaged') {
+        // Defensive guard (assertValidDevicePatch + sub-rules check already
+        // prevent this, but fail-closed to full pipeline if ever reached).
+        return null;
+      }
+      const list = perSegmentEntries.get(segIdx);
+      if (list) list.push([key, value]);
+      else perSegmentEntries.set(segIdx, [[key, value]]);
+    } else if (value !== null) {
+      newKeysEntries.push([key, value]);
+    }
+  }
+
+  const renderedSegments: string[] = new Array(split.segments.length);
+  let allPatchedUnmanagedYaml = '';
+
+  for (let i = 0; i < split.segments.length; i += 1) {
+    const seg = split.segments[i];
+    if (seg.kind !== 'unmanaged') {
+      renderedSegments[i] = seg.raw;
+      continue;
+    }
+
+    const entries = perSegmentEntries.get(i);
+    if (!entries) {
+      renderedSegments[i] = seg.raw;
+      allPatchedUnmanagedYaml = appendYamlFragment(allPatchedUnmanagedYaml, seg.raw);
+      continue;
+    }
+
+    const segDoc = parseDocument(seg.raw);
+    if (segDoc.errors.length > 0) {
+      return null;
+    }
+    applyPatchEntriesToDocument(segDoc, entries);
+
+    if (isMap(segDoc.contents) && segDoc.contents.items.length === 0) {
+      // Deleting every key in a segment would otherwise stringify as `{}\n`,
+      // which cannot be concatenated with sibling block-mapping sections.
+      renderedSegments[i] = '';
+    } else {
+      const renderedSeg = segDoc.toString();
+      renderedSegments[i] = renderedSeg;
+      allPatchedUnmanagedYaml = appendYamlFragment(allPatchedUnmanagedYaml, renderedSeg);
+    }
+  }
+
+  const newKeysYaml = newKeysEntries.length > 0 ? serializeNewKeysBlock(newKeysEntries) : '';
+  if (newKeysYaml !== '') {
+    allPatchedUnmanagedYaml = appendYamlFragment(allPatchedUnmanagedYaml, newKeysYaml);
+  }
+
+  // If every single key in a header-only document was deleted, delegate to the
+  // full pipeline so empty-mapping (`{}\n`) serialization & validation match.
+  if (allPatchedUnmanagedYaml.trim() === '' && !split.hasManagedOrSubRules) {
+    return null;
+  }
+
+  // Gate 2 (`parseBaseDocument`) + Gate 3 (`validateContextualRuleSetReferences`)
+  // on the complete patched unmanaged header document.
+  validatePatchedHeader(allPatchedUnmanagedYaml, metadata, deviceLabel);
+
+  // Reassemble segments in exact original order, placing newly added keys
+  // after the last section and before trailing EOF trivia.
+  let out = '';
+  for (const part of renderedSegments) {
+    if (part === '') continue;
+    out = appendYamlFragment(out, part);
+  }
+  if (newKeysYaml !== '') {
+    out = appendYamlFragment(out, newKeysYaml);
+  }
+  if (split.trailingTrivia !== '') {
+    out = appendYamlFragment(out, split.trailingTrivia);
+  }
+  return out;
+}
+
 /**
  * 设备渲染的**唯一**入口：静态校验 → 合并 → 结构校验 → 全量最终校验。
  *
@@ -310,9 +1018,24 @@ export function redactRenderedYaml(content: string): string {
 export interface BuildDeviceConfigOptions {
   /** Pre-parsed shared YAML Document cloned per device to avoid repeated parsing. */
   sharedDoc?: ReturnType<typeof parseDocument>;
+  /**
+   * Optional pre-validated shared config metadata (e.g. from
+   * `validateFinalRenderedConfigWithMetadata`). Allows the header-only fast
+   * path to validate patched headers against shared rule-provider behaviors
+   * without re-parsing untouched managed sections.
+   */
+  sharedMetadata?: ValidatedSharedConfigMetadata;
 }
 
-export function buildDeviceConfig(
+/**
+ * Full-document reference implementation of `buildDeviceConfig`.
+ *
+ * Used automatically whenever header-only patching guardrails require a full
+ * YAML AST pass (Tailscale features enabled, `sub-rules` patched, YAML
+ * anchors/aliases/merge keys/exotic syntax, or invalid managed sections), and
+ * exported for parity verification tests.
+ */
+export function buildDeviceConfigFull(
   sharedYaml: string,
   patch: unknown,
   deviceLabel: string,
@@ -320,8 +1043,38 @@ export function buildDeviceConfig(
   options?: BuildDeviceConfigOptions,
 ): string {
   assertValidDevicePatch(patch, deviceLabel);
-  const patched = renderDevicePatchedYaml(sharedYaml, patch, options?.sharedDoc);
-  const withFeatures = emitDeviceFeaturesYaml(patched, features, deviceLabel);
+
+  const hasFeatures = hasEnabledDeviceFeatures(features);
+  const patchEntries = Object.entries(patch);
+
+  let withFeatures: string;
+  if (patchEntries.length === 0 && !hasFeatures) {
+    // Still verify sharedYaml parses cleanly before parseBaseDocument so
+    // `device_patch_shared_unparsable` precedence matches `renderDevicePatchedYaml`.
+    const doc = options?.sharedDoc ? options.sharedDoc : parseDocument(sharedYaml);
+    if (doc.errors.length > 0) {
+      throw patchIssue(
+        'device_patch_shared_unparsable',
+        '共享渲染产物不是合法 YAML，无法叠加设备补丁。',
+        '$',
+      );
+    }
+    withFeatures = sharedYaml;
+  } else {
+    const doc = options?.sharedDoc ? options.sharedDoc.clone() : parseDocument(sharedYaml);
+    if (doc.errors.length > 0) {
+      throw patchIssue(
+        'device_patch_shared_unparsable',
+        '共享渲染产物不是合法 YAML，无法叠加设备补丁。',
+        '$',
+      );
+    }
+    applyPatchEntriesToDocument(doc, patchEntries);
+    if (hasFeatures) {
+      emitDeviceFeaturesOnDocument(doc, features, deviceLabel);
+    }
+    withFeatures = doc.toString();
+  }
 
   // parseBaseDocument 抛的 BaseParseError 本身就是 ConfigValidationError，但它的
   // 措辞是「base 怎么了」—— 设备场景要点名是哪台设备，否则用户在共享层保存被拦时
@@ -352,4 +1105,27 @@ export function buildDeviceConfig(
   }
 
   return withFeatures;
+}
+
+export function buildDeviceConfig(
+  sharedYaml: string,
+  patch: unknown,
+  deviceLabel: string,
+  features: DeviceFeatures = DeviceFeaturesSchema.parse({}),
+  options?: BuildDeviceConfigOptions,
+): string {
+  assertValidDevicePatch(patch, deviceLabel);
+
+  const fastResult = tryBuildDeviceConfigHeaderOnly(
+    sharedYaml,
+    patch,
+    deviceLabel,
+    features,
+    options,
+  );
+  if (fastResult !== null) {
+    return fastResult;
+  }
+
+  return buildDeviceConfigFull(sharedYaml, patch, deviceLabel, features, options);
 }
