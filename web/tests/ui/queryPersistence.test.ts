@@ -65,4 +65,109 @@ describe('query cache persistence', () => {
     q.clearQueries();
     expect(store.has('pm.query-cache.v1')).toBe(false);
   });
+
+  it('persists etags across reload and sends If-None-Match -> 304 on first revalidation', async () => {
+    const store = installBrowser('k1');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"persisted-v1"' }),
+        text: async () => JSON.stringify({ data: [{ id: 's1', name: 'sub-a' }] }),
+      })
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 304,
+        headers: new Headers({ ETag: 'W/"persisted-v1"' }),
+        text: async () => '',
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    // Session 1: fetch with ETag and wait for debounced persistence
+    let q = await loadQuery();
+    let { api } = await import('@/ui/data/api');
+    const first = await q.fetchQuery('sources', () => api.get('/subscriptions'));
+    expect(first).toEqual([{ id: 's1', name: 'sub-a' }]);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const raw = store.get('pm.query-cache.v1');
+    expect(raw).toBeTruthy();
+    const parsed = JSON.parse(raw!) as { entries: Record<string, unknown>; etags?: Record<string, string> };
+    expect(parsed.etags?.sources).toBe('W/"persisted-v1"');
+
+    // Session 2 (reload): data + etag are synchronously hydrated; revalidation sends If-None-Match -> 304
+    q = await loadQuery();
+    ({ api } = await import('@/ui/data/api'));
+    const hydrated = q.getQueryData('sources');
+    expect(hydrated).toEqual([{ id: 's1', name: 'sub-a' }]);
+
+    const revalidated = await q.fetchQuery('sources', () => api.get('/subscriptions'));
+    expect(revalidated).toBe(hydrated);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const secondHeaders = fetchMock.mock.calls[1][1].headers as Record<string, string>;
+    expect(secondHeaders['If-None-Match']).toBe('W/"persisted-v1"');
+  });
+
+  it('hydrates legacy localStorage cache entries without etags cleanly', async () => {
+    const store = installBrowser('k1');
+    // Seed a cache first to capture the valid owner hash, then rewrite without `etags`
+    let q = await loadQuery();
+    q.setQueryData('sources', [{ id: 'legacy-1' }]);
+    await vi.advanceTimersByTimeAsync(1000);
+    const saved = JSON.parse(store.get('pm.query-cache.v1')!) as {
+      owner: string;
+      savedAt: number;
+      entries: Record<string, unknown>;
+    };
+    store.set(
+      'pm.query-cache.v1',
+      JSON.stringify({ owner: saved.owner, savedAt: saved.savedAt, entries: { sources: [{ id: 'legacy-1' }] } }),
+    );
+
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      status: 200,
+      headers: new Headers({ ETag: 'W/"fresh-v2"' }),
+      text: async () => JSON.stringify({ data: [{ id: 'legacy-1' }, { id: 'new-2' }] }),
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    q = await loadQuery();
+    const { api } = await import('@/ui/data/api');
+    expect(q.getQueryData('sources')).toEqual([{ id: 'legacy-1' }]);
+
+    const refreshed = await q.fetchQuery('sources', () => api.get('/subscriptions'));
+    expect(refreshed).toEqual([{ id: 'legacy-1' }, { id: 'new-2' }]);
+    const headers = fetchMock.mock.calls[0][1].headers as Record<string, string>;
+    expect(headers['If-None-Match']).toBeUndefined();
+  });
+
+  it('clears cached etag when setQueryData overwrites entry locally', async () => {
+    installBrowser('k1');
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"v1"' }),
+        text: async () => JSON.stringify({ data: [{ id: 's1' }] }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ ETag: 'W/"v2"' }),
+        text: async () => JSON.stringify({ data: [{ id: 's1' }, { id: 's2' }] }),
+      });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const q = await loadQuery();
+    const { api } = await import('@/ui/data/api');
+    await q.fetchQuery('sources', () => api.get('/subscriptions'));
+    q.setQueryData('sources', [{ id: 's1' }, { id: 'optimistic' }]);
+
+    await q.fetchQuery('sources', () => api.get('/subscriptions'), true);
+    const secondHeaders = fetchMock.mock.calls[1][1].headers as Record<string, string>;
+    expect(secondHeaders['If-None-Match']).toBeUndefined();
+  });
 });

@@ -28,7 +28,7 @@ import {
 } from 'lucide-react';
 import { DataView } from '@/ui/agent';
 import { useAnchors, useGroups, usePolicies, useRuleSets } from '@/ui/data/hooks';
-import { setQueryData } from '@/ui/data/query';
+import { setQueryData, useIsomorphicLayoutEffect } from '@/ui/data/query';
 import { keys } from '@/ui/data/hooks';
 import type { Rule } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
@@ -158,6 +158,16 @@ export function RulesPage() {
   const terminus = useMemo(() => rules.find((r) => isActiveMatch(r)) ?? null, [rules]);
 
   /* filters */
+  const searchIndex = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const rule of rules) {
+      map.set(
+        rule.id,
+        `${rule.value} ${rule.note ?? ''} ${(rule.options ?? []).join(' ')} ${rule.policy} ${rule.type}`.toLowerCase(),
+      );
+    }
+    return map;
+  }, [rules]);
   const deferredUrlQuery = useDeferredValue(urlQuery);
   const q = deferredUrlQuery.trim().toLowerCase();
   const hasFilters = !!(policyFilter || typeFilter || statusFilter || q);
@@ -167,12 +177,12 @@ export function RulesPage() {
       if (typeFilter && rule.type !== typeFilter) return false;
       if (statusFilter === 'off' && rule.enabled !== false) return false;
       if (q) {
-        const hay = `${rule.value} ${rule.note ?? ''} ${(rule.options ?? []).join(' ')} ${rule.policy} ${rule.type}`.toLowerCase();
+        const hay = searchIndex.get(rule.id) ?? '';
         if (!hay.includes(q)) return false;
       }
       return true;
     },
-    [policyFilter, typeFilter, statusFilter, q],
+    [policyFilter, typeFilter, statusFilter, q, searchIndex],
   );
   const sections: AnchorSection[] = useMemo(
     () =>
@@ -222,30 +232,34 @@ export function RulesPage() {
 
   /* selection */
   const selecting = selected.size > 0;
-  const toggleSelect = useCallback(
-    (id: string, shift: boolean) => {
-      setSelected((current) => {
-        const next = new Set(current);
-        if (shift && lastPicked.current) {
-          const ids = flatVisible.map((r) => r.id);
-          const a = ids.indexOf(lastPicked.current);
-          const b = ids.indexOf(id);
-          if (a >= 0 && b >= 0) {
-            for (const rid of ids.slice(Math.min(a, b), Math.max(a, b) + 1)) next.add(rid);
-            return next;
-          }
+  const flatVisibleRef = useRef(flatVisible);
+  useIsomorphicLayoutEffect(() => {
+    flatVisibleRef.current = flatVisible;
+  });
+  const toggleSelect = useCallback((id: string, shift: boolean) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (shift && lastPicked.current) {
+        const ids = flatVisibleRef.current.map((r) => r.id);
+        const a = ids.indexOf(lastPicked.current);
+        const b = ids.indexOf(id);
+        if (a >= 0 && b >= 0) {
+          for (const rid of ids.slice(Math.min(a, b), Math.max(a, b) + 1)) next.add(rid);
+          return next;
         }
-        if (next.has(id)) next.delete(id);
-        else next.add(id);
-        return next;
-      });
-      lastPicked.current = id;
-    },
-    [flatVisible],
-  );
+      }
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+    lastPicked.current = id;
+  }, []);
 
   /* mutations */
-  const refetchBook = book.refetch;
+  const refetchBookRef = useRef(book.refetch);
+  useIsomorphicLayoutEffect(() => {
+    refetchBookRef.current = book.refetch;
+  });
   const onToggle = useCallback(
     async (rule: Rule, enabled: boolean) => {
       patchBookLocally(profileId, (list) => list.map((r) => (r.id === rule.id ? { ...r, enabled } : r)));
@@ -254,23 +268,27 @@ export function RulesPage() {
         afterRuleWrite(profileId);
       } catch (error) {
         notify.error(error, enabled ? '启用失败' : '停用失败');
-        void refetchBook();
+        void refetchBookRef.current();
       }
     },
-    [profileId, refetchBook],
+    [profileId],
   );
 
   const bookVersion = book.data?.version ?? 0;
+  const bookVersionRef = useRef(bookVersion);
+  useIsomorphicLayoutEffect(() => {
+    bookVersionRef.current = bookVersion;
+  });
   const onMove = useCallback(
     async (rule: Rule, direction: 'up' | 'down') => {
       try {
-        await ruleApi.move(profileId, rule.id, direction, bookVersion);
+        await ruleApi.move(profileId, rule.id, direction, bookVersionRef.current);
         afterRuleWrite(profileId);
       } catch (error) {
         notify.error(error, '移动失败');
       }
     },
-    [profileId, bookVersion],
+    [profileId],
   );
 
   const onDelete = useCallback(
@@ -344,10 +362,10 @@ export function RulesPage() {
         afterRuleWrite(profileId);
       } catch (error) {
         notify.error(error, '调整顺序失败');
-        void refetchBook();
+        void refetchBookRef.current();
       }
     },
-    [profileId, refetchBook],
+    [profileId],
   );
 
   const sensors = useSensors(

@@ -147,6 +147,7 @@ interface Stored {
   owner: string;
   savedAt: number;
   entries: Record<string, unknown>;
+  etags?: Record<string, string>;
 }
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -155,19 +156,23 @@ function writeStore(): void {
   persistTimer = null;
   const owner = ownerTag();
   if (!owner) return;
-  const rows: Array<[string, string]> = [];
+  const rows: Array<[string, string, string | undefined]> = [];
   for (const [key, entry] of entries) {
     if (entry.data === undefined || !isPersistedKey(key)) continue;
     const json = JSON.stringify(entry.data);
-    if (json.length <= ENTRY_MAX_CHARS) rows.push([key, json]);
+    if (json.length <= ENTRY_MAX_CHARS) rows.push([key, json, entry.etag]);
   }
   // Over budget: drop the biggest entries (rendered previews) first.
   rows.sort((a, b) => a[1].length - b[1].length);
   let total = 0;
   const kept = rows.filter(([, json]) => (total += json.length) <= STORE_MAX_CHARS);
+  const etagPairs = kept
+    .filter((row): row is [string, string, string] => typeof row[2] === 'string' && row[2].length > 0)
+    .map(([key, , etag]) => `${JSON.stringify(key)}:${JSON.stringify(etag)}`);
+  const etagsField = etagPairs.length > 0 ? `,"etags":{${etagPairs.join(',')}}` : '';
   const body = `{"owner":${JSON.stringify(owner)},"savedAt":${Date.now()},"entries":{${kept
     .map(([key, json]) => `${JSON.stringify(key)}:${json}`)
-    .join(',')}}}`;
+    .join(',')}}${etagsField}}`;
   try {
     window.localStorage.setItem(STORE_KEY, body);
   } catch {
@@ -198,10 +203,14 @@ function hydrate(): void {
       window.localStorage.removeItem(STORE_KEY);
       return;
     }
+    const storedEtags =
+      stored.etags && typeof stored.etags === 'object' ? (stored.etags as Record<string, unknown>) : undefined;
     for (const [key, data] of Object.entries(stored.entries)) {
       if (!isPersistedKey(key)) continue;
       const entry = entryFor(key);
       entry.data = data;
+      const etag = storedEtags?.[key];
+      entry.etag = typeof etag === 'string' && etag.length > 0 ? etag : undefined;
       entry.status = 'success';
       // updatedAt 0 = stale: shown immediately, refetched as soon as it mounts.
       entry.updatedAt = 0;
@@ -233,9 +242,12 @@ export function fetchQuery<T>(
           entry.failedAt = 0;
           entry.status = 'success';
           entry.updatedAt = Date.now();
-          entry.etag = outcome.etag ?? entry.etag;
+          const nextEtag = outcome.etag ?? entry.etag;
+          const etagChanged = nextEtag !== entry.etag;
+          entry.etag = nextEtag;
           entry.promise = null;
           notify(entry as Entry);
+          if (etagChanged) schedulePersist(key);
         }
         return entry.data as T;
       }
@@ -279,6 +291,7 @@ export function setQueryData<T>(key: string, updater: T | ((current: T | undefin
   const entry = entryFor<T>(key);
   entry.data =
     typeof updater === 'function' ? (updater as (current: T | undefined) => T)(entry.data) : updater;
+  entry.etag = undefined;
   entry.status = 'success';
   entry.error = undefined;
   entry.failedAt = 0;

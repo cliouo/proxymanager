@@ -19,7 +19,6 @@ import { navigateWithGuard } from '@/ui/features/groups/guard';
 import { FeedbackHost } from '@/ui/primitives';
 import { LogoMark } from '@/ui/viz/logo';
 import { ActivityBar } from './activity-bar';
-import { CommandPalette } from './command-palette';
 import { useHotkey } from './hotkeys';
 import { Sidebar, SidebarContent } from './sidebar';
 import { ActiveLineColors, profilePath, useActiveProfile } from './scope';
@@ -27,6 +26,11 @@ import { hydrateUiFromStorage, openAssistant, openPalette, setUi, useUi } from '
 
 const AssistantPanel = dynamic(
   () => import('@/ui/assistant/panel').then((mod) => mod.AssistantPanel),
+  { ssr: false },
+);
+
+const CommandPalette = dynamic(
+  () => import('./command-palette').then((mod) => mod.CommandPalette),
   { ssr: false },
 );
 
@@ -98,6 +102,7 @@ function GlobalHotkeys() {
 
 export function AppShell({ children }: { children: ReactNode }) {
   const assistantOpen = useUi((s) => s.assistantOpen);
+  const paletteOpen = useUi((s) => s.paletteOpen);
   const shareOpen = useUi((s) => s.shareOpen);
   const [wide, setWide] = useState(false);
 
@@ -178,7 +183,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </UiDialog>
           </div>
         )}
-        <CommandPalette />
+        {paletteOpen && <CommandPalette />}
         {shareOpen && <ShareDialog />}
         <FeedbackHost />
         <AgentHost />

@@ -1,9 +1,8 @@
 'use client';
 
-import { useMemo, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import Link from 'next/link';
 import type { EditorView } from '@codemirror/view';
-import { openSearchPanel } from '@codemirror/search';
 import { Button as UiButton } from '@ui-sdk/react/button';
 import {
   AlertTriangle,
@@ -23,7 +22,7 @@ import { DataView } from '@/ui/agent';
 import { ApiError, errorMessage } from '@/ui/data/api';
 import { usePreview, useSources } from '@/ui/data/hooks';
 import type { Collision, PreviewData, SnapshotSubStatus } from '@/ui/data/types';
-import { CodeEditor, revealLine } from '@/ui/editor/code-editor';
+import { LazyCodeEditor as CodeEditor } from '@/ui/editor/lazy-code-editor';
 import { cn } from '@/ui/lib/cn';
 import { formatBytes, formatCount, formatDate, relativeTime } from '@/ui/lib/format';
 import {
@@ -45,8 +44,13 @@ import { profileTitle } from '@/ui/shell/profile-switcher';
 import { useScope } from '@/ui/shell/scope';
 import { openShare } from '@/ui/shell/state';
 import { NodeName, RegionStrip } from '@/ui/viz/nodes';
-import { attachExtensions } from '@/ui/features/base/editor-ext';
 import { SECTION_LABEL, topLevelSections } from '@/ui/features/base/yaml-tools';
+
+type OutputEditorHandle = {
+  view: EditorView;
+  revealLine: typeof import('@/ui/editor/code-editor').revealLine;
+  openSearchPanel: typeof import('@codemirror/search').openSearchPanel;
+};
 
 const COUNTED = new Set(['proxies', 'proxy-groups', 'rules', 'rule-providers', 'proxy-providers']);
 
@@ -55,8 +59,33 @@ export function OutputView() {
   const preview = usePreview(profile);
   const sources = useSources();
   const { copied, copy } = useCopy();
-  const [view, setView] = useState<EditorView | null>(null);
+  const [editor, setEditor] = useState<OutputEditorHandle | null>(null);
+  const latestViewRef = useRef<EditorView | null>(null);
   const [wrap, setWrap] = useState(false);
+
+  useEffect(
+    () => () => {
+      latestViewRef.current = null;
+    },
+    [],
+  );
+
+  const onEditorReady = useCallback((next: EditorView) => {
+    latestViewRef.current = next;
+    void Promise.all([
+      import('@/ui/features/base/editor-ext'),
+      import('@/ui/editor/code-editor'),
+      import('@codemirror/search'),
+    ]).then(([ext, codeEditor, cmSearch]) => {
+      if (latestViewRef.current !== next) return;
+      ext.attachExtensions(next);
+      setEditor({
+        view: next,
+        revealLine: codeEditor.revealLine,
+        openSearchPanel: cmSearch.openSearchPanel,
+      });
+    });
+  }, []);
   const data = preview.data;
   const isTemplate = profile.kind === 'template';
   const title = profileTitle(profile);
@@ -169,7 +198,7 @@ export function OutputView() {
                 <div className="flex items-center gap-2 border-b border-line px-2 py-1.5">
                   <nav aria-label="跳到段落" className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none]">
                     {scalarSection && (
-                      <JumpChip label="常规" onClick={() => view && revealLine(view, scalarSection.line)} />
+                      <JumpChip label="常规" onClick={() => editor?.revealLine(editor.view, scalarSection.line)} />
                     )}
                     {blocks.map((section) => (
                       <JumpChip
@@ -177,12 +206,12 @@ export function OutputView() {
                         label={SECTION_LABEL[section.key] ?? section.key}
                         code={SECTION_LABEL[section.key] ? section.key : undefined}
                         count={COUNTED.has(section.key) ? section.count : null}
-                        onClick={() => view && revealLine(view, section.line)}
+                        onClick={() => editor?.revealLine(editor.view, section.line)}
                       />
                     ))}
                   </nav>
                   <Tooltip content="查找" shortcut="⌘F">
-                    <Button size="sm" variant="ghost" iconOnly icon={Search} aria-label="查找" onClick={() => view && openSearchPanel(view)} />
+                    <Button size="sm" variant="ghost" iconOnly icon={Search} aria-label="查找" onClick={() => editor?.openSearchPanel(editor.view)} />
                   </Tooltip>
                   <Tooltip content={wrap ? '不自动换行' : '自动换行'}>
                     <Button
@@ -203,10 +232,7 @@ export function OutputView() {
                     value={data.content}
                     readOnly
                     wrap={wrap}
-                    onReady={(next) => {
-                      attachExtensions(next);
-                      setView(next);
-                    }}
+                    onReady={onEditorReady}
                   />
                 </div>
               </Card>
@@ -216,9 +242,9 @@ export function OutputView() {
                 <AnchorsPanel
                   data={data}
                   onReveal={(anchor) => {
-                    if (!view) return;
+                    if (!editor) return;
                     const index = data.content.split('\n').findIndex((l) => new RegExp(`ANCHOR:\\s*${anchor}\\s*===`).test(l));
-                    if (index !== -1) revealLine(view, index + 1);
+                    if (index !== -1) editor.revealLine(editor.view, index + 1);
                   }}
                 />
               </div>

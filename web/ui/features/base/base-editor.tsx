@@ -1,9 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import type { EditorView } from '@codemirror/view';
-import { openSearchPanel } from '@codemirror/search';
 import { Button as UiButton } from '@ui-sdk/react/button';
 import {
   BookOpen,
@@ -21,7 +20,7 @@ import { ApiError, api, type ConfigIssue } from '@/ui/data/api';
 import { keys, refreshProfile, useAllRules, useBase, useGroups, useRuleSummary } from '@/ui/data/hooks';
 import { setQueryData } from '@/ui/data/query';
 import type { BaseData } from '@/ui/data/types';
-import { CodeEditor, revealLine } from '@/ui/editor/code-editor';
+import { LazyCodeEditor as CodeEditor } from '@/ui/editor/lazy-code-editor';
 import { cn } from '@/ui/lib/cn';
 import { formatDate, relativeTime } from '@/ui/lib/format';
 import {
@@ -41,7 +40,7 @@ import {
 import { useHotkey } from '@/ui/shell/hotkeys';
 import { profileTitle } from '@/ui/shell/profile-switcher';
 import { useScope } from '@/ui/shell/scope';
-import { attachExtensions, applyEdit, showDiagnostics, type CursorInfo, type LineDiagnostic } from './editor-ext';
+import type { CursorInfo, LineDiagnostic } from './editor-ext';
 import { MarkersSection, PoliciesSection, SnippetsSection, ValidationSection } from './inspector';
 import {
   affectedRuleCount,
@@ -69,6 +68,13 @@ interface SaveResult {
   updated_at: number;
 }
 
+type BaseEditorHandle = {
+  view: EditorView;
+  ext: typeof import('./editor-ext');
+  revealLine: typeof import('@/ui/editor/code-editor').revealLine;
+  openSearchPanel: typeof import('@codemirror/search').openSearchPanel;
+};
+
 export function BaseEditor() {
   const router = useRouter();
   const { profile, profileId, path } = useScope();
@@ -84,7 +90,8 @@ export function BaseEditor() {
   const [conflict, setConflict] = useState(false);
   const [saveIssues, setSaveIssues] = useState<ConfigIssue[] | null>(null);
   const [saveOrphans, setSaveOrphans] = useState<{ content: string; orphans: Orphan[] } | null>(null);
-  const [view, setView] = useState<EditorView | null>(null);
+  const [editor, setEditor] = useState<BaseEditorHandle | null>(null);
+  const latestViewRef = useRef<EditorView | null>(null);
   const [cursor, setCursor] = useState<CursorInfo | null>(null);
   const [wrap, setWrap] = useState(false);
   const [inspector, setInspector] = useState(true);
@@ -146,9 +153,29 @@ export function BaseEditor() {
   const policies = verdict?.policies ?? saved?.policies ?? [];
 
   /* editor wiring */
+  useEffect(
+    () => () => {
+      latestViewRef.current = null;
+    },
+    [],
+  );
+
   const onReady = useCallback((next: EditorView) => {
-    attachExtensions(next, setCursor);
-    setView(next);
+    latestViewRef.current = next;
+    void Promise.all([
+      import('./editor-ext'),
+      import('@/ui/editor/code-editor'),
+      import('@codemirror/search'),
+    ]).then(([ext, codeEditor, cmSearch]) => {
+      if (latestViewRef.current !== next) return;
+      ext.attachExtensions(next, setCursor);
+      setEditor({
+        view: next,
+        ext,
+        revealLine: codeEditor.revealLine,
+        openSearchPanel: cmSearch.openSearchPanel,
+      });
+    });
   }, []);
 
   const onChange = (value: string) => {
@@ -163,7 +190,7 @@ export function BaseEditor() {
   };
 
   const reveal = (line: number) => {
-    if (view) revealLine(view, line);
+    if (editor) editor.revealLine(editor.view, line);
   };
 
   const diagnostics = useMemo<LineDiagnostic[]>(() => {
@@ -180,8 +207,8 @@ export function BaseEditor() {
   }, [validation.status, validation.syntax, orphanGroups]);
 
   useEffect(() => {
-    if (view) showDiagnostics(view, diagnostics);
-  }, [view, diagnostics]);
+    if (editor) editor.ext.showDiagnostics(editor.view, diagnostics);
+  }, [editor, diagnostics]);
 
   /* save / discard / reload */
   const save = async () => {
@@ -282,14 +309,14 @@ export function BaseEditor() {
 
   /* quick fixes */
   const restoreAnchor = (name: string) => {
-    if (view) applyEdit(view, restoreAnchorEdit(view.state.doc.toString(), savedContent, name));
+    if (editor) editor.ext.applyEdit(editor.view, restoreAnchorEdit(editor.view.state.doc.toString(), savedContent, name));
   };
   const insertMarker = (kind: 'rule-providers' | 'proxy-groups') => {
-    if (view) applyEdit(view, injectionMarkerEdit(view.state.doc.toString(), kind));
+    if (editor) editor.ext.applyEdit(editor.view, injectionMarkerEdit(editor.view.state.doc.toString(), kind));
   };
   const insertSnippet = (snippet: Snippet) => {
-    if (!view) return;
-    applyEdit(view, snippetEdit(view.state.doc.toString(), cursor?.placed ? cursor.line : null, snippet.body));
+    if (!editor) return;
+    editor.ext.applyEdit(editor.view, snippetEdit(editor.view.state.doc.toString(), cursor?.placed ? cursor.line : null, snippet.body));
   };
   const findProviderLine = (name: string) => {
     const lines = content.split('\n');
@@ -433,7 +460,7 @@ export function BaseEditor() {
               <UiButton
                 type="button"
                 aria-label="查找"
-                onClick={() => view && openSearchPanel(view)}
+                onClick={() => editor?.openSearchPanel(editor.view)}
                 className="flex size-6 items-center justify-center rounded-md hover:bg-surface-3 hover:text-ink"
               >
                 <Search size={13} />

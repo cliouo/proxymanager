@@ -1,6 +1,6 @@
 'use client';
 
-import { useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import { memo, useCallback, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
 import Link from 'next/link';
 import { Button as UiButton } from '@ui-sdk/react/button';
 import {
@@ -20,13 +20,13 @@ import type { ProxyGroup } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
 import { Button, EmptyState, Kbd, notify, SearchInput, Skeleton } from '@/ui/primitives';
 import { groupTypeMeta, useLineColors } from '@/ui/viz/lines';
-import { useWorkspace } from './context';
+import { useSelectedGroupId, useWorkspace } from './context';
 import { reorderGroups } from './data';
 import { hasUnsavedEdits } from './guard';
 import { lockX } from './members';
 import { bucketBySection, memberSummary, type Bucket } from './model';
 
-function Row({
+const Row = memo(function Row({
   group,
   selected,
   onNavigate,
@@ -98,9 +98,13 @@ function Row({
       )}
     </UiButton>
   );
-}
+});
 
-function SortableRow(props: Parameters<typeof Row>[0]) {
+const SortableRow = memo(function SortableRow(props: {
+  group: ProxyGroup;
+  selected: boolean;
+  onNavigate: (event: MouseEvent<HTMLAnchorElement>, id: string) => void;
+}) {
   const { setNodeRef, listeners, transform, transition, isDragging } = useSortable({ id: props.group.id });
   return (
     <div
@@ -112,7 +116,7 @@ function SortableRow(props: Parameters<typeof Row>[0]) {
       <Row {...props} />
     </div>
   );
-}
+});
 
 function matches(group: ProxyGroup, query: string): boolean {
   const q = query.toLowerCase();
@@ -122,6 +126,7 @@ function matches(group: ProxyGroup, query: string): boolean {
 
 export function GroupList() {
   const ws = useWorkspace();
+  const selectedId = useSelectedGroupId();
   const [query, setQuery] = useState('');
   const listRef = useRef<HTMLDivElement>(null);
   const lastDragEnd = useRef(0);
@@ -131,8 +136,20 @@ export function GroupList() {
   );
 
   const buckets = useMemo(() => bucketBySection(ws.groups), [ws.groups]);
+  const bucketIds = useMemo(
+    () => new Map(buckets.map((b) => [b.section, b.groups.map((g) => g.id)])),
+    [buckets],
+  );
   const results = useMemo(() => (query.trim() ? ws.groups.filter((g) => matches(g, query.trim())) : null), [ws.groups, query]);
-  const visible = results ?? buckets.flatMap((b) => b.groups);
+  const visible = useMemo(() => results ?? buckets.flatMap((b) => b.groups), [results, buckets]);
+  const dataViewItems = useMemo(
+    () =>
+      visible.map((g) => ({
+        value: g.id,
+        label: `${g.name} · ${groupTypeMeta(g.type).short} · ${memberSummary(g, ws.summaryCtx)}${ws.ruleCounts[g.name] ? ` · ${ws.ruleCounts[g.name]} 条规则` : ''}${ws.brokenBindings.has(g.id) ? ' · 绑定异常' : ''}`,
+      })),
+    [visible, ws.summaryCtx, ws.ruleCounts, ws.brokenBindings],
+  );
 
   const persist = (next: Bucket[]) => {
     reorderGroups(ws.profileId, next.flatMap((b) => b.groups)).catch((error) => notify.error(error, '顺序没有保存'));
@@ -148,17 +165,21 @@ export function GroupList() {
     persist(buckets.map((b) => (b === bucket ? { ...b, groups: arrayMove(b.groups, from, to) } : b)));
   };
 
-  const onNavigate = (event: MouseEvent<HTMLAnchorElement>, id: string) => {
-    if (performance.now() - lastDragEnd.current < 250) {
-      event.preventDefault();
-      return;
-    }
-    if (event.metaKey || event.ctrlKey || event.shiftKey) return;
-    if (hasUnsavedEdits()) {
-      event.preventDefault();
-      void ws.select(id);
-    }
-  };
+  const selectGroup = ws.select;
+  const onNavigate = useCallback(
+    (event: MouseEvent<HTMLAnchorElement>, id: string) => {
+      if (performance.now() - lastDragEnd.current < 250) {
+        event.preventDefault();
+        return;
+      }
+      if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+      if (hasUnsavedEdits()) {
+        event.preventDefault();
+        void selectGroup(id);
+      }
+    },
+    [selectGroup],
+  );
 
   const focusRow = (id: string) =>
     listRef.current?.querySelector<HTMLElement>(`[data-group-id="${id}"]`)?.focus();
@@ -205,10 +226,7 @@ export function GroupList() {
       <DataView
         label="策略组列表"
         summary={`共 ${ws.groups.length} 个策略组${results ? `（匹配 ${results.length} 个）` : ''}`}
-        items={visible.map((g) => ({
-          value: g.id,
-          label: `${g.name} · ${groupTypeMeta(g.type).short} · ${memberSummary(g, ws.summaryCtx)}${ws.ruleCounts[g.name] ? ` · ${ws.ruleCounts[g.name]} 条规则` : ''}${ws.brokenBindings.has(g.id) ? ' · 绑定异常' : ''}`,
-        }))}
+        items={dataViewItems}
       >
       <div ref={listRef} onKeyDown={onKeyDown} className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {loading ? (
@@ -243,7 +261,7 @@ export function GroupList() {
           ) : (
             <div className="flex flex-col gap-0.5">
               {results.map((g) => (
-                <Row key={g.id} group={g} selected={g.id === ws.selectedId} onNavigate={onNavigate} />
+                <Row key={g.id} group={g} selected={g.id === selectedId} onNavigate={onNavigate} />
               ))}
             </div>
           )
@@ -255,9 +273,9 @@ export function GroupList() {
                   <span>{bucket.section || '未分组'}</span>
                   <span className="tnum text-ink-4">{bucket.groups.length}</span>
                 </div>
-                <SortableContext items={bucket.groups.map((g) => g.id)} strategy={verticalListSortingStrategy}>
+                <SortableContext items={bucketIds.get(bucket.section) ?? []} strategy={verticalListSortingStrategy}>
                   {bucket.groups.map((g) => (
-                    <SortableRow key={g.id} group={g} selected={g.id === ws.selectedId} onNavigate={onNavigate} />
+                    <SortableRow key={g.id} group={g} selected={g.id === selectedId} onNavigate={onNavigate} />
                   ))}
                 </SortableContext>
               </div>
