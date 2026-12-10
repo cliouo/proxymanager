@@ -1,7 +1,9 @@
 import { referencedProviderNamesInBaseYaml } from '@/lib/engine/renderer';
+import { weakEtagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { resolveScopeProfile } from '@/lib/profileScope';
+import { runWithKnownConfigVersion } from '@/lib/redis/l1EntityCache';
 import { getBase } from '@/lib/repos/baseRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { dispatch } from '@/lib/scenarios/_shared/dispatch';
@@ -11,33 +13,26 @@ import type { RuleSet } from '@/schemas/ruleSet';
 
 export const dynamic = 'force-dynamic';
 
-function weakEtagMatches(ifNoneMatch: string | null, etag: string): boolean {
-  if (!ifNoneMatch) return false;
-  const target = etag.replace(/^W\//, '');
-  return ifNoneMatch.split(',').some((part) => part.trim().replace(/^W\//, '') === target);
-}
-
 export const GET = withProblemDetails(async (request: Request) => {
   // Meta only — content lives in its own Redis key and is returned by the
   // [id] detail route. Keeps the list payload small however big the bodies get.
   // `referenced_in_base` is relative to the active profile's base.
-  const { id: profileId } = await resolveScopeProfile(request);
-  const ifNoneMatch = request.headers.get('if-none-match');
-  if (ifNoneMatch) {
-    const version = await getConfigVersion();
-    const etag = `W/"v${version}-rule-sets-${profileId}"`;
-    if (weakEtagMatches(ifNoneMatch, etag)) {
-      return new Response(null, {
-        status: 304,
-        headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
-      });
-    }
-  }
-  const [sets, base, version] = await Promise.all([
-    listRuleSets(),
-    getBase(profileId),
+  const [{ id: profileId }, version] = await Promise.all([
+    resolveScopeProfile(request),
     getConfigVersion(),
   ]);
+  const etag = `W/"v${version}-rule-sets-${profileId}"`;
+  if (weakEtagMatches(request.headers.get('if-none-match'), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
+    });
+  }
+  const {
+    data: [sets, base],
+  } = await runWithKnownConfigVersion(version, () =>
+    Promise.all([listRuleSets(), getBase(profileId)]),
+  );
   // Rule-sets referenced straight from the base body (e.g. mihomo DNS
   // `nameserver-policy: { rule-set:foo,bar }`) are real usages the renderer
   // honours but no RULE-SET rule names — the rules-hash usage count alone
@@ -48,7 +43,6 @@ export const GET = withProblemDetails(async (request: Request) => {
     void content;
     return { ...meta, referenced_in_base: baseRefs.has(s.name) };
   });
-  const etag = `W/"v${version}-rule-sets-${profileId}"`;
   return Response.json(
     { data, meta: { total: sets.length } },
     { headers: { ETag: etag, 'Cache-Control': 'private, no-cache' } },

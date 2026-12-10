@@ -1,6 +1,10 @@
+import { createHash } from 'node:crypto';
+import { weakEtagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { projectAliasKeysToHandles } from '@/lib/services/sourceAliasResolver';
 import { ProblemDetailsError } from '@/lib/http/problem';
+import { runWithKnownConfigVersion } from '@/lib/redis/l1EntityCache';
+import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import {
   createSubscription,
   listSubscriptionAdminViews,
@@ -11,10 +15,13 @@ import { effectiveSubscriptionRefreshMode, SubscriptionCreateSchema } from '@/sc
 
 export const dynamic = 'force-dynamic';
 
-export const GET = withProblemDetails(async () => {
+export const GET = withProblemDetails(async (request?: Request) => {
   // P-FFP v1: the admin view projection (effective policy + fingerprint-joined
   // health for remote rows; neither for local) is centralized here.
-  const views = await listSubscriptionAdminViews();
+  const version = await getConfigVersion();
+  const { data: views } = await runWithKnownConfigVersion(version, () =>
+    listSubscriptionAdminViews(),
+  );
   // pass-6 blocker 2: same opaque alias projection on the list surface
   const data = views.map((sub) => ({
     ...sub,
@@ -25,10 +32,25 @@ export const GET = withProblemDetails(async () => {
       return { ...op, sourceAliases: projectAliasKeysToHandles(aliases, [sub.name]) };
     }),
   }));
-  return Response.json(
-    { data, meta: { total: data.length } },
-    { headers: { 'Cache-Control': 'no-store' } },
-  );
+  // Include a content digest alongside configVersion because fetch_health
+  // updates independently of config:version.
+  const body = JSON.stringify({ data, meta: { total: data.length } });
+  const digest = createHash('sha256').update(body, 'utf8').digest('hex').slice(0, 16);
+  const etag = `W/"v${version}-subscriptions-${digest}"`;
+  if (weakEtagMatches(request?.headers.get('if-none-match') ?? null, etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ETag: etag, 'Cache-Control': 'no-store' },
+    });
+  }
+  return new Response(body, {
+    status: 200,
+    headers: {
+      'Content-Type': 'application/json',
+      ETag: etag,
+      'Cache-Control': 'no-store',
+    },
+  });
 });
 
 export const POST = withProblemDetails(async (request: Request) => {
