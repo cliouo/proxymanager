@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
@@ -8,7 +9,8 @@ const rateLimit = vi.hoisted(() => ({
 
 vi.mock('@/lib/rateLimit', () => rateLimit);
 
-import { proxy } from '@/proxy';
+import nextConfig from '@/next.config';
+import { config as proxyConfig, proxy } from '@/proxy';
 
 const ORIGINAL_ADMIN_KEY = process.env.ADMIN_KEY;
 const ADMIN_KEY = 'test-admin-key';
@@ -172,5 +174,61 @@ describe('proxy CORS and authentication partition', () => {
     expectExactCors(response);
     expect(body).not.toContain(ADMIN_KEY);
     expect(rateLimit.registerAuthFailure).not.toHaveBeenCalled();
+  });
+
+  it('excludes /api/v1/openapi.json from proxy matcher while keeping all other /api/v1 paths protected', () => {
+    const require = createRequire(import.meta.url);
+    const { getMiddlewareMatchers } = require('next/dist/build/analysis/get-page-static-info') as {
+      getMiddlewareMatchers: (
+        matchers: string[],
+        options: { nextConfig: Record<string, unknown> },
+      ) => unknown[];
+    };
+    const { getMiddlewareRouteMatcher } =
+      require('next/dist/shared/lib/router/utils/middleware-route-matcher') as {
+        getMiddlewareRouteMatcher: (
+          matchers: unknown[],
+        ) => (
+          pathname: string,
+          req: { headers: Record<string, string> },
+          query: Record<string, string>,
+        ) => boolean;
+      };
+
+    const compiled = getMiddlewareMatchers(proxyConfig.matcher, { nextConfig: {} });
+    const matches = getMiddlewareRouteMatcher(compiled);
+
+    expect(matches('/api/v1/openapi.json', { headers: {} }, {})).toBe(false);
+
+    for (const protectedPath of [
+      '/api/v1',
+      '/api/v1/health',
+      '/api/v1/base',
+      '/api/v1/subscriptions/example/manual-refresh',
+      '/api/v1/openapi.json/extra',
+      '/api/v1/openapi.json2',
+    ]) {
+      expect(matches(protectedPath, { headers: {} }, {}), protectedPath).toBe(true);
+    }
+
+    expect(matches('/api/sub/token/default', { headers: {} }, {})).toBe(false);
+  });
+
+  it('attaches static CORS headers for /api/v1/openapi.json via next.config.ts headers()', async () => {
+    expect(typeof nextConfig.headers).toBe('function');
+    const rules = await nextConfig.headers!();
+    const openapiRule = rules.find((rule) => rule.source === '/api/v1/openapi.json');
+    expect(openapiRule).toBeDefined();
+
+    const headerMap = Object.fromEntries(
+      openapiRule!.headers.map((h) => [h.key.toLowerCase(), h.value]),
+    );
+    expect(headerMap).toMatchObject({
+      'access-control-allow-origin': '*',
+      'access-control-allow-methods': 'GET, HEAD, OPTIONS',
+      'access-control-allow-headers': CORS_HEADERS['access-control-allow-headers'],
+      'access-control-expose-headers': CORS_HEADERS['access-control-expose-headers'],
+      'access-control-max-age': '86400',
+    });
   });
 });

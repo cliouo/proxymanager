@@ -106,5 +106,8 @@ export async function proxy(request: NextRequest): Promise<NextResponse> {
 }
 
 export const config = {
-  matcher: ['/api/v1/:path*'],
+  // Exclude `/api/v1/openapi.json` so the `force-static` OpenAPI spec is served
+  // directly from Vercel's Edge CDN with 0 proxy compute (CORS headers attached
+  // statically in `next.config.ts`).
+  matcher: ['/api/v1', '/api/v1/((?!openapi\\.json$).*)'],
 };

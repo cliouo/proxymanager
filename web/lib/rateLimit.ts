@@ -22,14 +22,28 @@ const WINDOW_SECONDS = 300;
 /** Failed attempts per IP per window before the caller should return 429. */
 const MAX_FAILURES = 30;
 
-/** Best-effort client IP from proxy headers (Vercel sets x-forwarded-for). */
+function firstForwardedIp(headerValue: string | null): string | null {
+  if (!headerValue) return null;
+  const first = headerValue.split(',')[0]?.trim();
+  return first || null;
+}
+
+/**
+ * Best-effort client IP from proxy headers.
+ * Prefers Vercel edge-stamped headers (`x-vercel-forwarded-for`, `x-real-ip`)
+ * before client-spoofable `x-forwarded-for`.
+ */
 export function clientIp(request: Request): string {
-  const xff = request.headers.get('x-forwarded-for');
-  if (xff) {
-    const first = xff.split(',')[0]?.trim();
-    if (first) return first;
-  }
-  return request.headers.get('x-real-ip')?.trim() || 'unknown';
+  const vercelForwarded = firstForwardedIp(request.headers.get('x-vercel-forwarded-for'));
+  if (vercelForwarded) return vercelForwarded;
+
+  const realIp = request.headers.get('x-real-ip')?.trim();
+  if (realIp) return realIp;
+
+  const xff = firstForwardedIp(request.headers.get('x-forwarded-for'));
+  if (xff) return xff;
+
+  return 'unknown';
 }
 
 const AUTH_FAIL_LUA = `

@@ -21,6 +21,24 @@ const nextConfig: NextConfig = {
   },
   // 同上：webpack 路径解析也锁在 web/，让 production build 不会越界。
   outputFileTracingRoot: path.join(__dirname),
+  async headers() {
+    return [
+      {
+        source: '/api/v1/openapi.json',
+        headers: [
+          { key: 'Access-Control-Allow-Origin', value: '*' },
+          { key: 'Access-Control-Allow-Methods', value: 'GET, HEAD, OPTIONS' },
+          {
+            key: 'Access-Control-Allow-Headers',
+            value:
+              'Authorization, Content-Type, Idempotency-Key, If-Match, If-None-Match, X-Fetch-Identity-Revision, X-Source',
+          },
+          { key: 'Access-Control-Expose-Headers', value: 'ETag, X-Build-Id, Location' },
+          { key: 'Access-Control-Max-Age', value: '86400' },
+        ],
+      },
+    ];
+  },
 };
 
 export default nextConfig;
