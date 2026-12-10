@@ -9,10 +9,10 @@ export const dynamic = 'force-dynamic';
  * Clients send `If-None-Match: W/"v<N>"` on tab focus / revalidation to receive
  * a zero-body `304 Not Modified` when nothing changed.
  */
-export const GET = withProblemDetails(async (request?: Request) => {
+export const GET = withProblemDetails(async (request: Request) => {
   const version = await getConfigVersion();
   const etag = `W/"v${version}"`;
-  if (weakEtagMatches(request?.headers.get('if-none-match') ?? null, etag)) {
+  if (weakEtagMatches(request.headers.get('if-none-match'), etag)) {
     return new Response(null, {
       status: 304,
       headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },

@@ -15,7 +15,7 @@ import { effectiveSubscriptionRefreshMode, SubscriptionCreateSchema } from '@/sc
 
 export const dynamic = 'force-dynamic';
 
-export const GET = withProblemDetails(async (request?: Request) => {
+export const GET = withProblemDetails(async (request: Request) => {
   // P-FFP v1: the admin view projection (effective policy + fingerprint-joined
   // health for remote rows; neither for local) is centralized here.
   const version = await getConfigVersion();
@@ -37,7 +37,7 @@ export const GET = withProblemDetails(async (request?: Request) => {
   const body = JSON.stringify({ data, meta: { total: data.length } });
   const digest = createHash('sha256').update(body, 'utf8').digest('hex').slice(0, 16);
   const etag = `W/"v${version}-subscriptions-${digest}"`;
-  if (weakEtagMatches(request?.headers.get('if-none-match') ?? null, etag)) {
+  if (weakEtagMatches(request.headers.get('if-none-match'), etag)) {
     return new Response(null, {
       status: 304,
       headers: { ETag: etag, 'Cache-Control': 'no-store' },

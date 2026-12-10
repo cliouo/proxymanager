@@ -5,8 +5,8 @@ import { getWorkspaceBootstrap } from '@/lib/services/setupService';
 
 export const dynamic = 'force-dynamic';
 
-export const GET = withProblemDetails(async (request?: Request) => {
-  const ifNoneMatch = request?.headers.get('if-none-match') ?? null;
+export const GET = withProblemDetails(async (request: Request) => {
+  const ifNoneMatch = request.headers.get('if-none-match');
   if (ifNoneMatch) {
     const version = await getConfigVersion();
     if (version > 0) {

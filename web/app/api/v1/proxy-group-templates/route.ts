@@ -12,8 +12,8 @@ import { ProxyGroupTemplateCreateSchema } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
 
-export const GET = withProblemDetails(async (request?: Request) => {
-  const ifNoneMatch = request?.headers.get('if-none-match') ?? null;
+export const GET = withProblemDetails(async (request: Request) => {
+  const ifNoneMatch = request.headers.get('if-none-match');
   const version = await getConfigVersion();
   const initialEtag = `W/"v${version}-proxy-group-templates"`;
   if (ifNoneMatch && weakEtagMatches(ifNoneMatch, initialEtag)) {
