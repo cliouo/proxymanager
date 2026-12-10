@@ -2,6 +2,7 @@ import { evalConfigMutation } from './auditedMutation';
 import { contentEtag } from '@/lib/http/etag';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
+import { readL1CachedEntity } from '@/lib/redis/l1EntityCache';
 import type { Rule } from '@/schemas/rule';
 import type { RuleSet } from '@/schemas/ruleSet';
 
@@ -39,12 +40,23 @@ function toStoredMeta(set: RuleSet): RuleSet {
  * back). Callers that need the body must go through getRuleSet /
  * getRuleSetContent / getRuleSetByName.
  */
-export async function listRuleSets(): Promise<RuleSet[]> {
-  const all = await getRedis().hgetall<Record<string, RuleSet>>(REDIS_KEYS.ruleSets);
-  if (!all) return [];
-  return Object.values(all)
-    .map(stripContent)
-    .sort((a, b) => a.name.localeCompare(b.name));
+export async function listRuleSets(options?: { knownVersion?: number }): Promise<RuleSet[]> {
+  const redis = getRedis();
+  const key = REDIS_KEYS.ruleSets;
+  return readL1CachedEntity<RuleSet[], Record<string, RuleSet> | null>({
+    redis,
+    cacheKey: key,
+    knownVersion: options?.knownVersion,
+    pipelineCommand: 'hgetall',
+    enqueuePipeline: (pipe) => pipe.hgetall!(key),
+    directRead: () => redis.hgetall<Record<string, RuleSet>>(key),
+    parse: (all) => {
+      if (!all) return [];
+      return Object.values(all)
+        .map(stripContent)
+        .sort((a, b) => a.name.localeCompare(b.name));
+    },
+  });
 }
 
 /** Read meta + standalone content atomically via MULTI/EXEC when available. */

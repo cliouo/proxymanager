@@ -1,6 +1,12 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import { compileLua51, luaRuntimeError, runLua51 } from '../helpers/lua51';
 import { CAS_ENTITY_WITH_HISTORY } from '@/lib/repos/namingCasRepo';
+import { AUDITED_NOOP_LUA, buildAuditedMutationScript } from '@/lib/repos/auditedMutation';
+import {
+  CAS_CREATE_PROFILE,
+  CAS_DELETE_PROFILE,
+  CAS_PATCH_PROFILE,
+} from '@/lib/repos/profilesRepo';
 import {
   CAS_SUBSCRIPTION_CHANGE,
   CAS_SUBSCRIPTION_DELETE,
@@ -345,6 +351,11 @@ describe('production Lua 5.1 compile gate', () => {
       ASSIGN_ORDINALS_LUA,
       ORDINAL_SNAPSHOT_LUA,
       CLEAR_ORDINALS_LUA,
+      CAS_CREATE_PROFILE,
+      CAS_PATCH_PROFILE,
+      CAS_DELETE_PROFILE,
+      AUDITED_NOOP_LUA,
+      buildAuditedMutationScript('return {1, "1"}', 1, 1),
     ])) {
       expect(() => compileLua51(script)).not.toThrow();
     }

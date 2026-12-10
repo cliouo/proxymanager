@@ -3,15 +3,46 @@ import { commitProfileConfigChanges } from './profileConfigMutationRepo';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import type { Rule } from '@/schemas/rule';
+import { readL1CachedEntity } from '@/lib/redis/l1EntityCache';
+import { RuleSchema, type Rule } from '@/schemas/rule';
 
 // Writes change config:version atomically; upserts assign that committed generation
 // as the entity revision, including script/clone callers outside the save service.
 
-export async function listRules(profileId: string): Promise<Rule[]> {
-  const all = await getRedis().hgetall<Record<string, Rule>>(REDIS_KEYS.rules(profileId));
-  if (!all) return [];
-  return Object.values(all);
+function normaliseRule(raw: unknown): Rule | null {
+  const parsed = RuleSchema.safeParse(raw);
+  if (!parsed.success) {
+    console.warn(
+      `[rulesRepo] skipping unparseable rule: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+    );
+    return null;
+  }
+  return parsed.data;
+}
+
+export async function listRules(
+  profileId: string,
+  options?: { knownVersion?: number },
+): Promise<Rule[]> {
+  const redis = getRedis();
+  const key = REDIS_KEYS.rules(profileId);
+  return readL1CachedEntity<Rule[], Record<string, unknown> | null>({
+    redis,
+    cacheKey: key,
+    knownVersion: options?.knownVersion,
+    pipelineCommand: 'hgetall',
+    enqueuePipeline: (pipe) => pipe.hgetall!(key),
+    directRead: () => redis.hgetall<Record<string, unknown>>(key),
+    parse: (all) => {
+      if (!all) return [];
+      const out: Rule[] = [];
+      for (const raw of Object.values(all)) {
+        const rule = normaliseRule(raw);
+        if (rule) out.push(rule);
+      }
+      return out;
+    },
+  });
 }
 
 export async function getRule(profileId: string, id: string): Promise<Rule | null> {

@@ -1,4 +1,6 @@
 import { getRedis } from '@/lib/redis/client';
+import { REDIS_KEYS } from '@/lib/redis/keys';
+import { getL1EntityCacheStore, parseConfigVersion } from '@/lib/redis/l1EntityCache';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { SetupStatusSchema } from '@/schemas/setup';
 import { ConfigPreflightUnavailableError } from '@/lib/config/errors';
@@ -556,26 +558,326 @@ export async function bootstrapSetup(
   };
 }
 
+const STARTER_SUMMARY: SetupApiStatus['starter'] = {
+  profile_name: 'default',
+  listener_ports: 'client-managed',
+  allow_lan: false,
+  mode: 'rule',
+  log_level: 'info',
+  dns_enabled: false,
+  tun_enabled: false,
+  sniffer_enabled: false,
+  rule_sets_total: 0,
+  proxy_groups: [
+    { name: '自动选择', type: 'url-test' },
+    { name: '默认', type: 'select' },
+  ],
+  final_rule: 'MATCH,默认',
+};
+
+const WORKSPACE_BOOTSTRAP_L1_KEY = 'workspace-bootstrap:v1';
+
+interface WorkspaceBootstrapResult {
+  status: SetupApiStatus;
+  profiles: Profile[];
+}
+
+function isValidCachedBootstrap(
+  cached: unknown,
+  version: number,
+): cached is WorkspaceBootstrapResult {
+  if (!cached || typeof cached !== 'object') return false;
+  const candidate = cached as { status?: unknown; profiles?: unknown };
+  return (
+    SetupStatusSchema.safeParse(candidate.status).success &&
+    (candidate.status as SetupApiStatus).revision === version &&
+    Array.isArray(candidate.profiles) &&
+    candidate.profiles.every((p) => ProfileSchema.safeParse(p).success)
+  );
+}
+
+interface BootstrapPipeline {
+  get: (key: string) => BootstrapPipeline;
+  hgetall: (key: string) => BootstrapPipeline;
+  type: (key: string) => BootstrapPipeline;
+  exists: (key: string) => BootstrapPipeline;
+  hlen: (key: string) => BootstrapPipeline;
+  exec: <T extends unknown[] = unknown[]>() => Promise<T>;
+}
+
+function createBootstrapPipeline(redis: ReturnType<typeof getRedis>): BootstrapPipeline | null {
+  if (typeof (redis as { pipeline?: unknown }).pipeline !== 'function') return null;
+  const pipe = redis.pipeline() as unknown as Partial<BootstrapPipeline>;
+  if (
+    !pipe ||
+    typeof pipe.get !== 'function' ||
+    typeof pipe.hgetall !== 'function' ||
+    typeof pipe.type !== 'function' ||
+    typeof pipe.exists !== 'function' ||
+    typeof pipe.hlen !== 'function' ||
+    typeof pipe.exec !== 'function'
+  ) {
+    return null;
+  }
+  return pipe as BootstrapPipeline;
+}
+
+function isValidType(actual: unknown, expected: 'hash' | 'zset'): boolean {
+  return actual === 'none' || actual === expected;
+}
+
 /** Startup read model; setup/repair paths still always inspect storage strictly. */
-export async function getWorkspaceBootstrap() {
+export async function getWorkspaceBootstrap(): Promise<WorkspaceBootstrapResult> {
+  const redis = getRedis();
+  const pipe1 = createBootstrapPipeline(redis);
+
+  if (pipe1) {
+    const store = getL1EntityCacheStore(redis);
+    // Warm L1 hit: 1 RTT (`GET config:version`), 0 HGETALLs, 0 payload bytes.
+    if (store.has(WORKSPACE_BOOTSTRAP_L1_KEY)) {
+      const liveVersion = parseConfigVersion(await redis.get<unknown>(REDIS_KEYS.configVersion));
+      if (liveVersion !== null && liveVersion > 0) {
+        const l1Hit = store.get<WorkspaceBootstrapResult>(WORKSPACE_BOOTSTRAP_L1_KEY, liveVersion);
+        if (l1Hit !== undefined) return l1Hit;
+      } else if (liveVersion === 0) {
+        store.observeVersion(0);
+      }
+    }
+
+    // Cold L1 miss: explicit 2-RTT read pipeline (plus optional Redis cache write = 2-3 RTTs).
+    // When `setup:provenance` is absent, skip downloading full `rules`, `proxy-groups`, and
+    // `base:content` by using EXISTS + GET base:meta + HLEN.
+    try {
+      pipe1
+        .get(REDIS_KEYS.configVersion)
+        .hgetall(REDIS_KEYS.profiles)
+        .get(REDIS_KEYS.setupProvenance)
+        .type(REDIS_KEYS.resolvedSnapshot)
+        .type(REDIS_KEYS.audit.events)
+        .type(REDIS_KEYS.audit.byId);
+      const [
+        versionRaw,
+        profilesRawVal,
+        provenanceRawVal,
+        snapshotType,
+        auditEventsType,
+        auditByIdType,
+      ] = await pipe1.exec<[unknown, Record<string, unknown> | null, unknown, string, string, string]>();
+
+      const version = parseConfigVersion(versionRaw);
+      if (version !== null) {
+        if (version > 0) {
+          const l1Hit = store.get<WorkspaceBootstrapResult>(WORKSPACE_BOOTSTRAP_L1_KEY, version);
+          if (l1Hit !== undefined) return l1Hit;
+        } else {
+          store.observeVersion(0);
+        }
+
+        const profilesRaw = profilesRawVal ?? {};
+        const parsedProfiles = parseIdHash(
+          profilesRaw,
+          (value) => ProfileSchema.safeParse(value),
+          (profile) => profile.id,
+        );
+        const defaultProfiles = parsedProfiles.values.filter(
+          (candidate) => candidate.name === 'default',
+        );
+        const profile = defaultProfiles.length === 1 ? defaultProfiles[0] : null;
+        const targetProfileId = profile?.id ?? STARTER_PROFILE_ID;
+        const commitStorageTypesValid =
+          isValidType(snapshotType, 'hash') &&
+          isValidType(auditEventsType, 'zset') &&
+          isValidType(auditByIdType, 'hash');
+        const provenanceRaw = provenanceRawVal ?? null;
+        const cacheKey = `workspace-bootstrap:v1:${version}`;
+
+        if (
+          provenanceRaw === null &&
+          commitStorageTypesValid &&
+          parsedProfiles.invalid === 0 &&
+          profile !== null
+        ) {
+          const pipe2 = createBootstrapPipeline(redis)!;
+          pipe2
+            .get(cacheKey)
+            .exists(REDIS_KEYS.base.content(targetProfileId))
+            .get(REDIS_KEYS.base.meta(targetProfileId))
+            .hlen(REDIS_KEYS.proxyGroups(targetProfileId))
+            .hlen(REDIS_KEYS.rules(targetProfileId))
+            .get(REDIS_KEYS.configVersion);
+          const [
+            cachedBootstrap,
+            baseContentExists,
+            baseMetaRaw,
+            proxyGroupsCount,
+            rulesCount,
+            versionAfterRaw,
+          ] = await pipe2.exec<[unknown, number, unknown, number, number, unknown]>();
+
+          if (isValidCachedBootstrap(cachedBootstrap, version)) {
+            if (version > 0) store.set(WORKSPACE_BOOTSTRAP_L1_KEY, version, cachedBootstrap);
+            return cachedBootstrap;
+          }
+
+          const versionAfter = parseConfigVersion(versionAfterRaw);
+          const parsedBaseMeta = BaseMetaSchema.safeParse(baseMetaRaw);
+          if (
+            versionAfter === version &&
+            Number(baseContentExists) === 1 &&
+            parsedBaseMeta.success
+          ) {
+            const known = REASON_DIAGNOSTICS.already_configured;
+            const status: SetupApiStatus = {
+              state: 'configured',
+              can_bootstrap: false,
+              revision: version,
+              starter_version: SETUP_STARTER_VERSION,
+              reason_codes: ['already_configured'],
+              inventory: {
+                profiles_total: Object.keys(profilesRaw).length,
+                profiles_valid: parsedProfiles.values.length,
+                profiles_invalid: 0,
+                default_profile_id: profile.id,
+                has_base: true,
+                base_content_present: true,
+                base_meta_present: true,
+                proxy_groups_total: Number(proxyGroupsCount ?? 0),
+                proxy_groups_invalid: 0,
+                rules_total: Number(rulesCount ?? 0),
+                rules_invalid: 0,
+                source_type: profile.source.type,
+              },
+              starter: STARTER_SUMMARY,
+              provenance: null,
+              diagnostics: [
+                diagnostic('already_configured', known.component, known.message, known.repairable),
+              ],
+            };
+            const result: WorkspaceBootstrapResult = {
+              status,
+              profiles: parsedProfiles.values.sort((a, b) => a.name.localeCompare(b.name)),
+            };
+            if (version > 0) store.set(WORKSPACE_BOOTSTRAP_L1_KEY, version, result);
+            await redis.set(cacheKey, result, { ex: 60 });
+            return result;
+          }
+        } else if (provenanceRaw !== null) {
+          const pipe2 = createBootstrapPipeline(redis)!;
+          pipe2
+            .get(cacheKey)
+            .get(REDIS_KEYS.base.content(targetProfileId))
+            .get(REDIS_KEYS.base.meta(targetProfileId))
+            .hgetall(REDIS_KEYS.proxyGroups(targetProfileId))
+            .hgetall(REDIS_KEYS.rules(targetProfileId))
+            .get(REDIS_KEYS.configVersion);
+          const [
+            cachedBootstrap,
+            baseContentVal,
+            baseMetaVal,
+            proxyGroupsRawVal,
+            rulesRawVal,
+            versionAfterRaw,
+          ] = await pipe2.exec<
+            [
+              unknown,
+              string | null,
+              unknown,
+              Record<string, unknown> | null,
+              Record<string, unknown> | null,
+              unknown,
+            ]
+          >();
+
+          if (isValidCachedBootstrap(cachedBootstrap, version)) {
+            if (version > 0) store.set(WORKSPACE_BOOTSTRAP_L1_KEY, version, cachedBootstrap);
+            return cachedBootstrap;
+          }
+
+          if (parseConfigVersion(versionAfterRaw) === version) {
+            const proxyGroupsRaw = proxyGroupsRawVal ?? {};
+            const rulesRaw = rulesRawVal ?? {};
+            const parsedGroups = parseIdHash(
+              proxyGroupsRaw,
+              (value) => ProxyGroupSchema.safeParse(value),
+              (group) => group.id,
+            );
+            const parsedRules = parseIdHash(
+              rulesRaw,
+              (value) => RuleSchema.safeParse(value),
+              (rule) => rule.id,
+            );
+            const baseContentPresent = typeof baseContentVal === 'string';
+            const baseMetaPresent = baseMetaVal !== null && baseMetaVal !== undefined;
+            const parsedBaseMeta = BaseMetaSchema.safeParse(baseMetaVal);
+            const baseRecordValid =
+              (!baseContentPresent && !baseMetaPresent) ||
+              (baseContentPresent &&
+                baseMetaPresent &&
+                parsedBaseMeta.success &&
+                parsedBaseMeta.data.etag === computeEtag(baseContentVal));
+            const parsedProvenance = SetupProvenanceSchema.safeParse(provenanceRaw);
+
+            const snapshot: SetupSnapshot = {
+              revision: version,
+              root: {
+                revision: version,
+                revisionValid: true,
+                profilesRaw,
+                profilesTypeValid: true,
+                provenanceRaw,
+                provenanceTypeValid: true,
+                commitStorageTypesValid,
+              },
+              profiles: parsedProfiles.values,
+              profile,
+              targetProfileId,
+              storage: {
+                baseContentPresent,
+                baseMetaPresent,
+                baseContent: baseContentPresent ? baseContentVal : null,
+                baseMeta: baseMetaPresent ? baseMetaVal : null,
+                proxyGroupsRaw,
+                rulesRaw,
+                typeIssues: [],
+              },
+              proxyGroups: parsedGroups.values,
+              rules: parsedRules.values,
+              invalidProfiles: parsedProfiles.invalid,
+              invalidProxyGroups: parsedGroups.invalid,
+              invalidRules: parsedRules.invalid,
+              defaultProfileCount: defaultProfiles.length,
+              baseRecordValid,
+              storedProvenance: parsedProvenance.success ? parsedProvenance.data : null,
+              provenanceRecordInvalid: !parsedProvenance.success,
+            };
+            const result: WorkspaceBootstrapResult = {
+              status: statusFromSnapshot(snapshot),
+              profiles: snapshot.profiles.sort((a, b) => a.name.localeCompare(b.name)),
+            };
+            if (result.status.state === 'configured') {
+              if (version > 0) store.set(WORKSPACE_BOOTSTRAP_L1_KEY, version, result);
+              await redis.set(cacheKey, result, { ex: 60 });
+            }
+            return result;
+          }
+        }
+      }
+    } catch {
+      // WRONGTYPE or transient pipeline error: fall back to strict inspection path below.
+    }
+  }
+
   const version = await getConfigVersion();
   const key = `workspace-bootstrap:v1:${version}`;
-  const cached = await getRedis().get<{ status: SetupApiStatus; profiles: Profile[] }>(key);
-  if (
-    cached &&
-    SetupStatusSchema.safeParse(cached.status).success &&
-    cached.status.revision === version &&
-    Array.isArray(cached.profiles) &&
-    cached.profiles.every((p) => ProfileSchema.safeParse(p).success)
-  )
-    return cached;
+  const cached = await redis.get<WorkspaceBootstrapResult>(key);
+  if (isValidCachedBootstrap(cached, version)) return cached;
   const snapshot = await loadSetupSnapshot();
-  const result = {
+  const result: WorkspaceBootstrapResult = {
     status: statusFromSnapshot(snapshot),
     profiles: snapshot.profiles.sort((a, b) => a.name.localeCompare(b.name)),
   };
   // Versioned + short TTL: never trust an eternal initialized flag.
   if (result.status.state === 'configured')
-    await getRedis().set(`workspace-bootstrap:v1:${snapshot.revision}`, result, { ex: 60 });
+    await redis.set(`workspace-bootstrap:v1:${snapshot.revision}`, result, { ex: 60 });
   return result;
 }

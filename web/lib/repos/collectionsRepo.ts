@@ -1,5 +1,10 @@
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
+import {
+  getKnownConfigVersion,
+  getL1EntityCacheStore,
+  readL1CachedEntity,
+} from '@/lib/redis/l1EntityCache';
 import { attachRawOperators, restoreRawOperators } from '@/lib/repos/rawOperators';
 import {
   CAS_PIPELINE_ENTITY_WITH_ORDINALS,
@@ -9,6 +14,11 @@ import { safeJsonClone, safeJsonStringify } from '@/lib/security/safeJson';
 import type { OrdinalReservationPlan } from '@/lib/services/nodeOrdinalService';
 import { CollectionSchema, type Collection } from '@/schemas/collection';
 
+interface CachedCollections {
+  items: Collection[];
+  rawOperatorsById: Record<string, unknown>;
+}
+
 function normalise(raw: unknown): Collection | null {
   const parsed = CollectionSchema.safeParse(raw);
   if (!parsed.success) return null;
@@ -17,15 +27,64 @@ function normalise(raw: unknown): Collection | null {
   return rawOperators === undefined ? parsed.data : attachRawOperators(parsed.data, rawOperators);
 }
 
-export async function listCollections(): Promise<Collection[]> {
-  const all = await getRedis().hgetall<Record<string, unknown>>(REDIS_KEYS.collections);
-  if (!all) return [];
-  const out: Collection[] = [];
-  for (const raw of Object.values(all)) {
-    const c = normalise(raw);
-    if (c) out.push(c);
+function hydrateCachedCollections(cached: CachedCollections): Collection[] {
+  return cached.items.map((item) => {
+    if (Object.prototype.hasOwnProperty.call(cached.rawOperatorsById, item.id)) {
+      return attachRawOperators(item, cached.rawOperatorsById[item.id]);
+    }
+    return item;
+  });
+}
+
+export async function listCollections(options?: {
+  knownVersion?: number;
+}): Promise<Collection[]> {
+  const redis = getRedis();
+  const key = REDIS_KEYS.collections;
+  const cached = await readL1CachedEntity<CachedCollections, Record<string, unknown> | null>({
+    redis,
+    cacheKey: key,
+    knownVersion: options?.knownVersion,
+    pipelineCommand: 'hgetall',
+    enqueuePipeline: (pipe) => pipe.hgetall!(key),
+    directRead: () => redis.hgetall<Record<string, unknown>>(key),
+    parse: (all) => {
+      if (!all) return { items: [], rawOperatorsById: {} };
+      const items: Collection[] = [];
+      const rawOperatorsById: Record<string, unknown> = {};
+      for (const raw of Object.values(all)) {
+        const parsed = CollectionSchema.safeParse(raw);
+        if (!parsed.success) continue;
+        items.push(parsed.data);
+        const rawOperators = (raw as { operators?: unknown })?.operators;
+        if (rawOperators !== undefined) {
+          rawOperatorsById[parsed.data.id] = rawOperators;
+        }
+      }
+      items.sort((a, b) => a.name.localeCompare(b.name));
+      return { items, rawOperatorsById };
+    },
+  });
+  return hydrateCachedCollections(cached);
+}
+
+/** Lightweight existence check via HEXISTS (avoids HGETALL + Zod on profile source checks). */
+export async function collectionExists(id: string): Promise<boolean> {
+  const redis = getRedis();
+  const knownVersion = getKnownConfigVersion();
+  if (knownVersion !== undefined && knownVersion > 0) {
+    const cached = getL1EntityCacheStore(redis).get<CachedCollections>(
+      REDIS_KEYS.collections,
+      knownVersion,
+    );
+    if (cached !== undefined) {
+      return cached.items.some((c) => c.id === id);
+    }
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+  if (typeof (redis as { hexists?: unknown }).hexists === 'function') {
+    return (await redis.hexists(REDIS_KEYS.collections, id)) === 1;
+  }
+  return (await redis.hget<unknown>(REDIS_KEYS.collections, id)) !== null;
 }
 
 export async function getCollection(id: string): Promise<Collection | null> {

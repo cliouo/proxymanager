@@ -1,6 +1,7 @@
 import { evalConfigMutation } from './auditedMutation';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
+import { readL1CachedEntity } from '@/lib/redis/l1EntityCache';
 import type { BaseConfig } from '@/schemas/base';
 
 export type BaseMeta = Omit<BaseConfig, 'content'>;
@@ -21,15 +22,31 @@ export type SetBasePrecondition =
   | { type: 'etag'; etag: string }
   | { type: 'must-not-exist' };
 
-export async function getBase(profileId: string): Promise<BaseRecord | null> {
+export async function getBase(
+  profileId: string,
+  options?: { knownVersion?: number },
+): Promise<BaseRecord | null> {
   // P2-1: single MGET, not two independent GETs — two GETs can interleave with
   // a concurrent write and read a torn "old content + new etag" combination.
-  const [content, meta] = await getRedis().mget<[string | null, BaseMeta | null]>(
-    REDIS_KEYS.base.content(profileId),
-    REDIS_KEYS.base.meta(profileId),
-  );
-  if (content === null || meta === null || content === undefined || meta === undefined) return null;
-  return { content, ...meta };
+  const redis = getRedis();
+  const contentKey = REDIS_KEYS.base.content(profileId);
+  const metaKey = REDIS_KEYS.base.meta(profileId);
+  return readL1CachedEntity<BaseRecord | null, [string | null, BaseMeta | null]>({
+    redis,
+    cacheKey: `base:${profileId}`,
+    knownVersion: options?.knownVersion,
+    pipelineCommand: 'mget',
+    enqueuePipeline: (pipe) => pipe.mget!(contentKey, metaKey),
+    directRead: () => redis.mget<[string | null, BaseMeta | null]>(contentKey, metaKey),
+    parse: (pair) => {
+      if (!Array.isArray(pair)) return null;
+      const [content, meta] = pair;
+      if (content === null || meta === null || content === undefined || meta === undefined) {
+        return null;
+      }
+      return { content, ...meta };
+    },
+  });
 }
 
 /**
