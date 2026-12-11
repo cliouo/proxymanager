@@ -26,7 +26,7 @@ import {
 } from '@/ui/primitives';
 import { Page, PageHeader } from '@/ui/shell/page';
 import { HealthPill, sourceHealth, TrafficMeter, trafficOf } from '@/ui/viz/health';
-import { deletePool, deleteSource, refreshSource, setPoolEnabled, setSourceEnabled } from './actions';
+import { deletePool, deleteSource, refreshSource, refreshSourcesBatch, setPoolEnabled, setSourceEnabled } from './actions';
 import { AddSourceDialog, NewPoolDialog } from './create-dialogs';
 import {
   activeMembers,
@@ -313,11 +313,14 @@ export function SourcesIndex() {
 
   const refreshAll = async () => {
     setRefreshingAll(true);
-    const results = await Promise.all(refreshable.map((s) => refreshSource(s, true)));
-    setRefreshingAll(false);
-    const failed = refreshable.filter((_, i) => !results[i]);
-    if (failed.length === 0) notify.success(`已刷新 ${results.length} 个订阅源`);
-    else notify.warn(`${results.length - failed.length} 个刷新成功，${failed.length} 个失败`, failed.map(sourceTitle).join('、'));
+    try {
+      const results = await refreshSourcesBatch(refreshable, 3);
+      const failed = refreshable.filter((_, i) => !results[i]);
+      if (failed.length === 0) notify.success(`已刷新 ${results.length} 个订阅源`);
+      else notify.warn(`${results.length - failed.length} 个刷新成功，${failed.length} 个失败`, failed.map(sourceTitle).join('、'));
+    } finally {
+      setRefreshingAll(false);
+    }
   };
 
   const loadError = tab === 'sources' ? sources.error : pools.error;

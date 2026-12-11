@@ -29,6 +29,7 @@
  * was the whole point of unifying the pipeline.
  */
 
+import { createHash } from 'node:crypto';
 import {
   parseDocument,
   stringify as stringifyYaml,
@@ -38,19 +39,13 @@ import {
   type YAMLMap,
   type YAMLSeq,
 } from 'yaml';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { ConfigValidationError, type ConfigValidationIssue } from '@/lib/config/errors';
-import {
-  assertMergedRuleRenderable,
-  mergeWithTemplate,
-  ProxyGroupExcludeTypeSchema,
-  type Collection,
-  type ProfileSource,
-  type ProxyGroup,
-  type ProxyGroupTemplate,
-  type Rule,
-  type Subscription,
-} from '@/schemas';
+import { assertMergedRuleRenderable, type Rule } from '@/schemas/rule';
+import { mergeWithTemplate, ProxyGroupExcludeTypeSchema, type ProxyGroup, type ProxyGroupTemplate } from '@/schemas/proxyGroup';
+import type { Collection } from '@/schemas/collection';
+import type { ProfileSource } from '@/schemas/profile';
+import type { Subscription } from '@/schemas/subscription';
 import {
   invalidateResolvedSnapshot,
   setResolvedSnapshot,
@@ -91,7 +86,7 @@ import {
   validateMihomoProxyList,
   type MihomoProxyValidationOptions,
 } from '@/lib/proxies/mihomoProxyValidator';
-import type { Operator } from '@/schemas';
+import type { Operator } from '@/schemas/operator';
 import { parseBaseDocument } from './parser';
 import {
   referencedProviderNames,
@@ -299,6 +294,14 @@ export interface ResolveOptions extends RenderOptions {
   /** One read-only ordinal plan shared by every source and collection stage. */
   ordinalPlanningSession?: OrdinalPlanningSession;
   ordinalDomainRegistry?: OrdinalDomainRegistry;
+  /**
+   * Optional background task scheduler injected by HTTP route handlers
+   * (e.g. wrapping Next.js `after()`). When provided, advisory
+   * `setResolvedSnapshot` persistence is scheduled asynchronously off the
+   * hot response path; when omitted (Vitest, scripts, preflight), existing
+   * synchronous awaiting is preserved identically.
+   */
+  defer?: (task: () => Promise<void>) => void;
 }
 
 export interface ResolveResult extends RenderResult {
@@ -894,8 +897,9 @@ async function resolveConfigInternal(
   const collisions = Array.from(collisionMap.values());
 
   if (opts.persistSnapshot !== false && opts.snapshotProfileId) {
+    const profileId = opts.snapshotProfileId;
     const snapshot: ResolvedSnapshot = {
-      profileId: opts.snapshotProfileId,
+      profileId,
       nodeNames,
       collisions,
       subscriptions: subStatuses,
@@ -906,7 +910,11 @@ async function resolveConfigInternal(
       computedAt: Date.now(),
       buildId: rendered.buildId,
     };
-    await setResolvedSnapshot(opts.snapshotProfileId, snapshot).catch(() => undefined);
+    if (opts.defer) {
+      opts.defer(() => setResolvedSnapshot(profileId, snapshot).catch(() => undefined));
+    } else {
+      await setResolvedSnapshot(profileId, snapshot).catch(() => undefined);
+    }
   }
 
   return {
@@ -1665,10 +1673,119 @@ function validateFinalProxyDocument(doc: ReturnType<typeof parseDocument>): void
  */
 export type ParsedBaseDocument = ReturnType<typeof parseBaseDocument>;
 
+/**
+ * Validated cross-section metadata extracted from a shared config's managed
+ * sections (`proxies`, `proxy-groups`, `proxy-providers`, `rule-providers`,
+ * `rules`, plus any untouched `sub-rules`).
+ *
+ * Used by the header-only device patching fast path (`devicePatch.ts`) to run
+ * full contextual rule-set reference validation on patched non-managed headers
+ * without re-parsing or re-validating thousands of untouched proxies and rules.
+ */
+export interface ValidatedSharedConfigMetadata {
+  ruleProviderBehaviors: ReadonlyMap<string, string>;
+  ruleProviderNames: ReadonlySet<string>;
+  proxyNames: ReadonlySet<string>;
+  groupNames: ReadonlySet<string>;
+  providerNames: ReadonlySet<string>;
+}
+
+const MAX_VALIDATED_REF_RING = 4;
+const MAX_VALIDATED_HASH_ENTRIES = 32;
+
+interface ValidatedRefEntry {
+  content: string;
+  sha256?: string;
+  metadata: ValidatedSharedConfigMetadata;
+}
+
+const validatedRefRing: ValidatedRefEntry[] = [];
+const validatedHashCache = new Map<string, ValidatedSharedConfigMetadata>();
+
+function hashSharedContentKey(content: string): string {
+  return `${content.length}:${createHash('sha256').update(content, 'utf8').digest('hex')}`;
+}
+
+/**
+ * Record validated managed-section metadata for an exact shared YAML string.
+ * Stores a small exact-reference ring (zero hashing cost when the same string
+ * reference flows directly from `resolveConfig` into `buildDeviceConfig`) and
+ * promotes hashes lazily into a bounded LRU for cross-deserialization hits
+ * (e.g. Redis cache reads) without retaining large strings long-term.
+ */
+export function recordValidatedSharedConfigMetadata(
+  content: string,
+  metadata: ValidatedSharedConfigMetadata,
+): void {
+  for (let i = 0; i < validatedRefRing.length; i += 1) {
+    if (validatedRefRing[i].content === content) {
+      const [existing] = validatedRefRing.splice(i, 1);
+      existing.metadata = metadata;
+      validatedRefRing.push(existing);
+      return;
+    }
+  }
+  if (validatedRefRing.length >= MAX_VALIDATED_REF_RING) {
+    const evicted = validatedRefRing.shift()!;
+    const key = evicted.sha256 ?? hashSharedContentKey(evicted.content);
+    setValidatedHashCache(key, evicted.metadata);
+  }
+  validatedRefRing.push({ content, metadata });
+}
+
+function setValidatedHashCache(key: string, metadata: ValidatedSharedConfigMetadata): void {
+  if (validatedHashCache.has(key)) {
+    validatedHashCache.delete(key);
+  } else if (validatedHashCache.size >= MAX_VALIDATED_HASH_ENTRIES) {
+    const oldest = validatedHashCache.keys().next().value;
+    if (oldest !== undefined) validatedHashCache.delete(oldest);
+  }
+  validatedHashCache.set(key, metadata);
+}
+
+export function getCachedValidatedSharedConfigMetadata(
+  content: string,
+): ValidatedSharedConfigMetadata | undefined {
+  // Fast path: O(1) exact string reference match (zero hashing).
+  for (let i = validatedRefRing.length - 1; i >= 0; i -= 1) {
+    if (validatedRefRing[i].content === content) {
+      return validatedRefRing[i].metadata;
+    }
+  }
+  // Secondary path: exact length + SHA-256 content match (handles identical
+  // YAML strings freshly deserialized from Redis cache).
+  if (validatedRefRing.length === 0 && validatedHashCache.size === 0) return undefined;
+  const key = hashSharedContentKey(content);
+  for (let i = validatedRefRing.length - 1; i >= 0; i -= 1) {
+    const entry = validatedRefRing[i];
+    if (entry.content.length !== content.length) continue;
+    entry.sha256 ??= hashSharedContentKey(entry.content);
+    if (entry.sha256 === key) {
+      setValidatedHashCache(key, entry.metadata);
+      return entry.metadata;
+    }
+  }
+  const cached = validatedHashCache.get(key);
+  if (cached !== undefined) {
+    // Refresh LRU position.
+    validatedHashCache.delete(key);
+    validatedHashCache.set(key, cached);
+  }
+  return cached;
+}
+
 export function validateFinalRenderedConfig(
   content: string,
   preParsedDoc?: ParsedBaseDocument,
 ): void {
+  const metadata = validateFinalRenderedConfigWithMetadata(content, preParsedDoc);
+  recordValidatedSharedConfigMetadata(content, metadata);
+}
+
+export function validateFinalRenderedConfigWithMetadata(
+  content: string,
+  preParsedDoc?: ParsedBaseDocument,
+): ValidatedSharedConfigMetadata {
   let doc: ParsedBaseDocument;
   if (preParsedDoc !== undefined) {
     doc = preParsedDoc;
@@ -1860,6 +1977,14 @@ export function validateFinalRenderedConfig(
     undefined,
     true,
   );
+
+  return {
+    ruleProviderBehaviors,
+    ruleProviderNames,
+    proxyNames,
+    groupNames,
+    providerNames,
+  };
 }
 
 const ASCII_ONLY_RE = /^[\x00-\x7F]+$/u;
@@ -1982,7 +2107,7 @@ function decodeAnchoredRegexLiteral(pattern: string): string | null {
   return literal;
 }
 
-function validateContextualRuleSetReferences(
+export function validateContextualRuleSetReferences(
   root: Record<string, unknown>,
   behaviors: ReadonlyMap<string, string>,
 ): void {

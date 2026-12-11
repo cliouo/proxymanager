@@ -1,7 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { getAdminKey, withConditionalEtag, withLowPriority } from './api';
+import { getAdminKey, request, withConditionalEtag, withLowPriority } from './api';
 
 /**
  * A deliberately small stale-while-revalidate cache.
@@ -40,6 +40,18 @@ interface Entry<T = unknown> {
 }
 
 const entries = new Map<string, Entry>();
+let lastVersionEtag: string | undefined;
+let lastConfigVersion: number | null = null;
+let versionCheckPromise: Promise<void> | null = null;
+
+/** Seed the global configVersion heartbeat from responses that already report configVersion. */
+export function noteConfigVersion(version: number, etag?: string): void {
+  if (!Number.isFinite(version) || version < 0) return;
+  if (lastConfigVersion === null || version >= lastConfigVersion) {
+    lastConfigVersion = version;
+    lastVersionEtag = etag ?? `W/"v${version}"`;
+  }
+}
 
 function entryFor<T>(key: string): Entry<T> {
   let entry = entries.get(key) as Entry<T> | undefined;
@@ -123,8 +135,8 @@ const ENTRY_MAX_CHARS = 400_000;
 const STORE_MAX_CHARS = 2_500_000;
 
 const PERSISTED = [
-  /^(workspace-bootstrap|profiles|setup|sources|pools|templates|history:ledger)$/,
-  /^p:[^:]+:(dashboard|meta|groups|groups-book|policies|anchors|rule-summary|rule-sets|rule-book|rules-all|devices|chains|preview-meta|summary)$/,
+  /^(workspace-bootstrap|profiles|setup|sources|pools|templates|history:ledger|source-labels)$/,
+  /^p:[^:]+:(workspace|dashboard|meta|groups|groups-book|policies|anchors|rule-summary|rule-sets|rule-book|rules-all|devices|chains|preview-meta|summary)$/,
 ];
 
 export function isPersistedKey(key: string): boolean {
@@ -147,6 +159,7 @@ interface Stored {
   owner: string;
   savedAt: number;
   entries: Record<string, unknown>;
+  etags?: Record<string, string>;
 }
 
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
@@ -155,19 +168,23 @@ function writeStore(): void {
   persistTimer = null;
   const owner = ownerTag();
   if (!owner) return;
-  const rows: Array<[string, string]> = [];
+  const rows: Array<[string, string, string | undefined]> = [];
   for (const [key, entry] of entries) {
     if (entry.data === undefined || !isPersistedKey(key)) continue;
     const json = JSON.stringify(entry.data);
-    if (json.length <= ENTRY_MAX_CHARS) rows.push([key, json]);
+    if (json.length <= ENTRY_MAX_CHARS) rows.push([key, json, entry.etag]);
   }
   // Over budget: drop the biggest entries (rendered previews) first.
   rows.sort((a, b) => a[1].length - b[1].length);
   let total = 0;
   const kept = rows.filter(([, json]) => (total += json.length) <= STORE_MAX_CHARS);
+  const etagPairs = kept
+    .filter((row): row is [string, string, string] => typeof row[2] === 'string' && row[2].length > 0)
+    .map(([key, , etag]) => `${JSON.stringify(key)}:${JSON.stringify(etag)}`);
+  const etagsField = etagPairs.length > 0 ? `,"etags":{${etagPairs.join(',')}}` : '';
   const body = `{"owner":${JSON.stringify(owner)},"savedAt":${Date.now()},"entries":{${kept
     .map(([key, json]) => `${JSON.stringify(key)}:${json}`)
-    .join(',')}}}`;
+    .join(',')}}${etagsField}}`;
   try {
     window.localStorage.setItem(STORE_KEY, body);
   } catch {
@@ -198,10 +215,14 @@ function hydrate(): void {
       window.localStorage.removeItem(STORE_KEY);
       return;
     }
+    const storedEtags =
+      stored.etags && typeof stored.etags === 'object' ? (stored.etags as Record<string, unknown>) : undefined;
     for (const [key, data] of Object.entries(stored.entries)) {
       if (!isPersistedKey(key)) continue;
       const entry = entryFor(key);
       entry.data = data;
+      const etag = storedEtags?.[key];
+      entry.etag = typeof etag === 'string' && etag.length > 0 ? etag : undefined;
       entry.status = 'success';
       // updatedAt 0 = stale: shown immediately, refetched as soon as it mounts.
       entry.updatedAt = 0;
@@ -233,9 +254,12 @@ export function fetchQuery<T>(
           entry.failedAt = 0;
           entry.status = 'success';
           entry.updatedAt = Date.now();
-          entry.etag = outcome.etag ?? entry.etag;
+          const nextEtag = outcome.etag ?? entry.etag;
+          const etagChanged = nextEtag !== entry.etag;
+          entry.etag = nextEtag;
           entry.promise = null;
           notify(entry as Entry);
+          if (etagChanged) schedulePersist(key);
         }
         return entry.data as T;
       }
@@ -275,10 +299,33 @@ export function getQueryData<T>(key: string): T | undefined {
   return entries.get(key)?.data as T | undefined;
 }
 
+/** Passively subscribe to cached query data without triggering any network fetch. */
+export function useCachedQueryData<T>(key: string | null): T | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (!key) return () => undefined;
+      const entry = entryFor<T>(key);
+      entry.listeners.add(listener);
+      return () => {
+        entry.listeners.delete(listener);
+        if (entry.listeners.size === 0) evictUnmountedIfNeeded();
+      };
+    },
+    [key],
+  );
+  useSyncExternalStore(
+    key ? subscribe : noopSubscribe,
+    () => (key ? entryFor<T>(key).version : -1),
+    () => -1,
+  );
+  return key ? (entries.get(key)?.data as T | undefined) : undefined;
+}
+
 export function setQueryData<T>(key: string, updater: T | ((current: T | undefined) => T)): void {
   const entry = entryFor<T>(key);
   entry.data =
     typeof updater === 'function' ? (updater as (current: T | undefined) => T)(entry.data) : updater;
+  entry.etag = undefined;
   entry.status = 'success';
   entry.error = undefined;
   entry.failedAt = 0;
@@ -342,6 +389,9 @@ export function invalidate(...matchers: Matcher[]): void {
 export function clearQueries(): void {
   entries.clear();
   pendingInvalidations.clear();
+  lastVersionEtag = undefined;
+  lastConfigVersion = null;
+  versionCheckPromise = null;
   if (persistTimer) clearTimeout(persistTimer);
   persistTimer = null;
   try {
@@ -362,21 +412,88 @@ export function prefetchQuery<T>(key: string, fetcher: () => Promise<T>, staleTi
   fetchQuery(key, fetcher, false, (f) => withLowPriority(f)).catch(() => undefined);
 }
 
+function getStaleMountedEntries(now: number): Array<[string, Entry, () => Promise<unknown>]> {
+  const stale: Array<[string, Entry, () => Promise<unknown>]> = [];
+  for (const [key, entry] of entries) {
+    if (entry.listeners.size === 0) continue;
+    const fetcher = activeFetcherFor(entry);
+    if (!fetcher) continue;
+    if (entry.data !== undefined && now - entry.failedAt < ERROR_COOLDOWN_MS) continue;
+    const ttl = effectiveStaleTime(entry);
+    if (now - entry.updatedAt > ttl) {
+      stale.push([key, entry, fetcher]);
+    }
+  }
+  return stale;
+}
+
+function triggerStaleRevalidation(stale: Array<[string, Entry, () => Promise<unknown>]>): void {
+  for (const [key, , fetcher] of stale) {
+    fetchQuery(key, fetcher).catch(() => undefined);
+  }
+}
+
 if (typeof window !== 'undefined') {
   const revalidateActive = () => {
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
-    const now = Date.now();
-    for (const [key, entry] of entries) {
-      if (entry.listeners.size === 0) continue;
-      const fetcher = activeFetcherFor(entry);
-      if (!fetcher) continue;
-      if (entry.data !== undefined && now - entry.failedAt < ERROR_COOLDOWN_MS) continue;
-      const ttl = effectiveStaleTime(entry);
-      if (now - entry.updatedAt > ttl) {
-        fetchQuery(key, fetcher).catch(() => undefined);
+    const checkStartedAt = Date.now();
+    const stale = getStaleMountedEntries(checkStartedAt);
+    if (stale.length === 0) return;
+    if (versionCheckPromise) return;
+
+    let check: Promise<void> | null = null;
+    check = (async () => {
+      try {
+        const outcome = await withConditionalEtag(lastVersionEtag, () =>
+          request<{ configVersion?: number; data?: { configVersion?: number } }>('/version', { retries: 0 }),
+        );
+        const now = Date.now();
+        if (outcome.notModified) {
+          lastVersionEtag = outcome.etag ?? lastVersionEtag;
+          for (const [key, entry, fetcher] of stale) {
+            if (entry.invalidatedAt >= checkStartedAt) continue;
+            if (entry.data !== undefined) {
+              entry.updatedAt = now;
+            } else if (entry.listeners.size > 0) {
+              fetchQuery(key, fetcher).catch(() => undefined);
+            }
+          }
+          return;
+        }
+        const payload = outcome.value;
+        const nextVersion =
+          typeof payload?.configVersion === 'number'
+            ? payload.configVersion
+            : typeof payload?.data?.configVersion === 'number'
+              ? payload.data.configVersion
+              : null;
+        const nextEtag = outcome.etag ?? (nextVersion !== null ? `W/"v${nextVersion}"` : undefined);
+        const unchanged =
+          lastConfigVersion !== null && nextVersion !== null && nextVersion === lastConfigVersion;
+        if (nextVersion !== null) lastConfigVersion = nextVersion;
+        if (nextEtag) lastVersionEtag = nextEtag;
+        if (unchanged) {
+          for (const [key, entry, fetcher] of stale) {
+            if (entry.invalidatedAt >= checkStartedAt) continue;
+            if (entry.data !== undefined) {
+              entry.updatedAt = now;
+            } else if (entry.listeners.size > 0) {
+              fetchQuery(key, fetcher).catch(() => undefined);
+            }
+          }
+          return;
+        }
+        triggerStaleRevalidation(getStaleMountedEntries(now));
+      } catch {
+        // Fallback for older backends or mocked tests where /api/v1/version returns 404 or fails.
+        triggerStaleRevalidation(getStaleMountedEntries(Date.now()));
+      } finally {
+        if (versionCheckPromise === check) versionCheckPromise = null;
       }
-    }
+    })();
+
+    versionCheckPromise = check;
   };
   window.addEventListener('focus', revalidateActive);
   window.addEventListener('online', revalidateActive);

@@ -1,6 +1,7 @@
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { ProxyGroupSchema, type ProxyGroup } from '@/schemas';
+import { readL1CachedEntity } from '@/lib/redis/l1EntityCache';
+import { ProxyGroupSchema, type ProxyGroup } from '@/schemas/proxyGroup';
 
 function normalise(raw: unknown): ProxyGroup | null {
   const parsed = ProxyGroupSchema.safeParse(raw);
@@ -29,15 +30,29 @@ export function sortProxyGroups(groups: readonly ProxyGroup[]): ProxyGroup[] {
   return [...groups].sort(byRank);
 }
 
-export async function listProxyGroups(profileId: string): Promise<ProxyGroup[]> {
-  const all = await getRedis().hgetall<Record<string, unknown>>(REDIS_KEYS.proxyGroups(profileId));
-  if (!all) return [];
-  const out: ProxyGroup[] = [];
-  for (const raw of Object.values(all)) {
-    const g = normalise(raw);
-    if (g) out.push(g);
-  }
-  return sortProxyGroups(out);
+export async function listProxyGroups(
+  profileId: string,
+  options?: { knownVersion?: number },
+): Promise<ProxyGroup[]> {
+  const redis = getRedis();
+  const key = REDIS_KEYS.proxyGroups(profileId);
+  return readL1CachedEntity<ProxyGroup[], Record<string, unknown> | null>({
+    redis,
+    cacheKey: key,
+    knownVersion: options?.knownVersion,
+    pipelineCommand: 'hgetall',
+    enqueuePipeline: (pipe) => pipe.hgetall!(key),
+    directRead: () => redis.hgetall<Record<string, unknown>>(key),
+    parse: (all) => {
+      if (!all) return [];
+      const out: ProxyGroup[] = [];
+      for (const raw of Object.values(all)) {
+        const g = normalise(raw);
+        if (g) out.push(g);
+      }
+      return sortProxyGroups(out);
+    },
+  });
 }
 
 export async function getProxyGroup(profileId: string, id: string): Promise<ProxyGroup | null> {

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { REDIS_KEYS } from '@/lib/redis/keys';
+import { runLua51 } from '../helpers/lua51';
 import {
   RuleSchema,
   type Collection,
@@ -15,6 +16,9 @@ const stores = new Map<string, Map<string, unknown>>();
 const kv = new Map<string, unknown>();
 /** Plain-key counters (config:version INCRs land here). */
 const counters = new Map<string, number>();
+let evalCount = 0;
+const hexistsCalls: Array<[string, string]> = [];
+const hgetallCalls: string[] = [];
 function bucket(key: string): Map<string, unknown> {
   let m = stores.get(key);
   if (!m) {
@@ -24,20 +28,129 @@ function bucket(key: string): Map<string, unknown> {
   return m;
 }
 
+function toRedisString(value: unknown): string {
+  return typeof value === 'string' ? value : JSON.stringify(value);
+}
+
+function fromRedisString(key: string, raw: string): unknown {
+  if (key.startsWith('base:content:')) return raw;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
+
+const luaRedisBridge = {
+  call(cmd: string, ...args: unknown[]): unknown {
+    const key = String(args[0] ?? '');
+    switch (cmd) {
+      case 'GET': {
+        if (counters.has(key)) return String(counters.get(key)!);
+        const val = kv.get(key);
+        return val === undefined ? null : toRedisString(val);
+      }
+      case 'SET': {
+        const raw = String(args[1] ?? '');
+        if (key === REDIS_KEYS.configVersion) {
+          counters.set(key, Number(raw));
+        } else {
+          kv.set(key, fromRedisString(key, raw));
+        }
+        return 'OK';
+      }
+      case 'INCR': {
+        const next = (counters.get(key) ?? 0) + 1;
+        counters.set(key, next);
+        return next;
+      }
+      case 'DEL': {
+        let deleted = 0;
+        for (const k of args.map(String)) {
+          if (kv.delete(k)) deleted += 1;
+          if (stores.delete(k)) deleted += 1;
+        }
+        return deleted;
+      }
+      case 'HGET': {
+        const field = String(args[1] ?? '');
+        const val = stores.get(key)?.get(field);
+        return val === undefined ? null : toRedisString(val);
+      }
+      case 'HEXISTS': {
+        const field = String(args[1] ?? '');
+        return stores.get(key)?.has(field) ? 1 : 0;
+      }
+      case 'HLEN':
+        return stores.get(key)?.size ?? 0;
+      case 'HGETALL': {
+        const m = stores.get(key);
+        if (!m) return [];
+        const flat: string[] = [];
+        for (const [f, v] of m.entries()) {
+          flat.push(f, toRedisString(v));
+        }
+        return flat;
+      }
+      case 'HSET': {
+        const field = String(args[1] ?? '');
+        const raw = String(args[2] ?? '');
+        bucket(key).set(field, fromRedisString(key, raw));
+        return 1;
+      }
+      case 'HDEL': {
+        const m = stores.get(key);
+        if (!m) return 0;
+        let removed = 0;
+        for (const f of args.slice(1).map(String)) {
+          if (m.delete(f)) removed += 1;
+        }
+        if (m.size === 0) stores.delete(key);
+        return removed;
+      }
+      default:
+        throw new Error(`unsupported lua redis cmd: ${cmd}`);
+    }
+  },
+};
+
+const luaGlobals = {
+  cjson: {
+    decode: (raw: unknown): unknown => {
+      if (typeof raw !== 'string') throw new Error('cjson.decode expects a string');
+      return JSON.parse(raw);
+    },
+  },
+  pcall: ((fn: (raw: unknown) => unknown, raw: unknown): unknown => {
+    try {
+      return [true, fn(raw)];
+    } catch {
+      return [false, 'decode error'];
+    }
+  }) as unknown as (raw: unknown) => unknown,
+};
+
 const fakeRedis = {
   hgetall: async (key: string) => {
-    const m = bucket(key);
-    return m.size === 0 ? null : Object.fromEntries(m);
+    hgetallCalls.push(key);
+    const m = stores.get(key);
+    return !m || m.size === 0 ? null : Object.fromEntries(m);
   },
-  hget: async (key: string, id: string) => bucket(key).get(id) ?? null,
+  hget: async (key: string, id: string) => stores.get(key)?.get(id) ?? null,
+  hexists: async (key: string, id: string) => {
+    hexistsCalls.push([key, id]);
+    return stores.get(key)?.has(id) ? 1 : 0;
+  },
   hset: async (key: string, payload: Record<string, unknown>) => {
     const m = bucket(key);
     for (const [id, v] of Object.entries(payload)) m.set(id, v);
   },
   hdel: async (key: string, ...ids: string[]) => {
-    const m = bucket(key);
+    const m = stores.get(key);
+    if (!m) return 0;
     let n = 0;
     for (const id of ids) if (m.delete(id)) n++;
+    if (m.size === 0) stores.delete(key);
     return n;
   },
   get: async (key: string) => kv.get(key) ?? counters.get(key) ?? null,
@@ -45,31 +158,14 @@ const fakeRedis = {
   set: async (key: string, value: unknown) => {
     kv.set(key, value);
   },
-  // Simulate baseRepo's CAS_SET_BASE Lua (P2-1): CAS on the meta etag, then
-  // write content + meta + bump version.
-  eval: async (_script: string, keys: string[], args: (string | number)[]) => {
-    if (keys[0] === REDIS_KEYS.configVersion) {
-      const current = counters.get(keys[0]) ?? 0;
-      if (current !== Number(args[0])) return [0, String(current)];
-      let index = 3;
-      const count = Number(args[2]);
-      for (let n = 0; n < count; n++)
-        bucket(keys[1]).set(String(args[index++]), JSON.parse(String(args[index++])));
-      const deletes = Number(args[index++]);
-      for (let n = 0; n < deletes; n++) bucket(keys[1]).delete(String(args[index++]));
-      counters.set(keys[0], current + 1);
-      return [1, String(current + 1)];
-    }
-    const [metaKey, contentKey, versionKey] = keys;
-    const [check, expectedEtag, content, metaJson] = args.map(String);
-    if (check === '1') {
-      const cur = kv.get(metaKey) as { etag?: string } | undefined;
-      if ((cur?.etag ?? '') !== expectedEtag) return [0, cur?.etag ?? ''];
-    }
-    kv.set(contentKey, content);
-    kv.set(metaKey, JSON.parse(metaJson));
-    counters.set(versionKey, (counters.get(versionKey) ?? 0) + 1);
-    return [1, ''];
+  eval: async (script: string, keys: string[], args: (string | number)[]) => {
+    evalCount += 1;
+    return runLua51(
+      script,
+      { KEYS: keys, ARGV: args.map(String) },
+      luaRedisBridge,
+      { globals: luaGlobals as never },
+    );
   },
   del: async (key: string) => {
     kv.delete(key);
@@ -127,6 +223,9 @@ beforeEach(async () => {
   stores.clear();
   kv.clear();
   counters.clear();
+  evalCount = 0;
+  hexistsCalls.length = 0;
+  hgetallCalls.length = 0;
   svc = await import('@/lib/services/profileService');
 });
 
@@ -464,5 +563,99 @@ describe('profileService — clone-on-create (Phase 2)', () => {
     await expect(
       svc.createProfile({ name: 'x', copy_from: '00000000-0000-0000-0000-000000000000' }),
     ).rejects.toThrow(/复制来源/);
+  });
+
+  it('assertSourceValid uses lightweight HEXISTS and never calls HGETALL on subscriptions/collections', async () => {
+    const sub = seedSub({ name: 's1' });
+    const col = seedCollection({ name: 'c1' });
+    hgetallCalls.length = 0;
+    hexistsCalls.length = 0;
+
+    await svc.createProfile({ name: 'bound-sub', source: { type: 'subscription', id: sub.id } });
+    await svc.createProfile({ name: 'bound-col', source: { type: 'collection', id: col.id } });
+
+    expect(hexistsCalls).toEqual([
+      [REDIS_KEYS.subscriptions, sub.id],
+      [REDIS_KEYS.collections, col.id],
+    ]);
+    expect(hgetallCalls).not.toContain(REDIS_KEYS.subscriptions);
+    expect(hgetallCalls).not.toContain(REDIS_KEYS.collections);
+  });
+
+  it('clones base + groups + rules + multi-entry taxonomy + devices atomically in 1 eval and 1 version bump', async () => {
+    const src = seedProfile({ name: 'default' });
+    seedOwnedConfig(src);
+    // Add multiple taxonomy entries to verify zero N+1 taxonomy writes.
+    bucket(REDIS_KEYS.taxonomy.groups(src.id)).set('GroupA', { kind: 'regional', region: 'HK' });
+    bucket(REDIS_KEYS.taxonomy.groups(src.id)).set('GroupB', { kind: 'platform' });
+    seedDevice(src, { name: 'iphone' });
+    counters.set(REDIS_KEYS.configVersion, 10);
+    evalCount = 0;
+
+    const dest = await svc.createProfile({ name: 'atomic-clone', copy_from: src.id });
+
+    // Single atomic Lua eval, single config:version bump (10 -> 11, NOT +5!).
+    expect(evalCount).toBe(1);
+    expect(counters.get(REDIS_KEYS.configVersion)).toBe(11);
+    expect(bucket(REDIS_KEYS.taxonomy.groups(dest.id)).size).toBe(3);
+    expect(bucket(REDIS_KEYS.taxonomy.groups(dest.id)).get('GroupA')).toEqual({
+      kind: 'regional',
+      region: 'HK',
+    });
+    expect(bucket(REDIS_KEYS.devices(dest.id)).size).toBe(1);
+  });
+
+  it('prevents concurrent duplicate-name creates via atomic Lua CAS', async () => {
+    seedProfile({ name: 'default' });
+    const settled = await Promise.allSettled([
+      svc.createProfile({ name: 'race-profile' }),
+      svc.createProfile({ name: 'race-profile' }),
+    ]);
+
+    const fulfilled = settled.filter((r) => r.status === 'fulfilled');
+    const rejected = settled.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      problem: { status: 409 },
+    });
+  });
+
+  it('merges concurrent non-conflicting patches via CAS retry without lost updates', async () => {
+    seedProfile({ name: 'default' });
+    const sub = seedSub({ name: 's1' });
+    const target = seedProfile({ name: 'work', source: { type: 'none' } });
+    counters.set(REDIS_KEYS.configVersion, 5);
+
+    const [p1, p2] = await Promise.all([
+      svc.patchProfile(target.id, { notes: 'hello' }),
+      svc.patchProfile(target.id, { source: { type: 'subscription', id: sub.id } }),
+    ]);
+    expect(p1).toBeDefined();
+    expect(p2).toBeDefined();
+
+    const finalRecord = await svc.getProfile(target.id);
+    expect(finalRecord?.notes).toBe('hello');
+    expect(finalRecord?.source).toEqual({ type: 'subscription', id: sub.id });
+    expect(counters.get(REDIS_KEYS.configVersion)).toBe(7);
+  });
+
+  it('prevents concurrent renames to the same target name via atomic Lua CAS', async () => {
+    seedProfile({ name: 'default' });
+    const a = seedProfile({ name: 'alpha' });
+    const b = seedProfile({ name: 'beta' });
+    counters.set(REDIS_KEYS.configVersion, 3);
+
+    const settled = await Promise.allSettled([
+      svc.patchProfile(a.id, { name: 'shared-name' }),
+      svc.patchProfile(b.id, { name: 'shared-name' }),
+    ]);
+    const fulfilled = settled.filter((r) => r.status === 'fulfilled');
+    const rejected = settled.filter((r) => r.status === 'rejected');
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect((rejected[0] as PromiseRejectedResult).reason).toMatchObject({
+      problem: { status: 409 },
+    });
   });
 });

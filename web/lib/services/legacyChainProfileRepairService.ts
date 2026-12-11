@@ -27,7 +27,10 @@ import {
   rulesBlockViolations,
 } from '@/lib/services/baseService';
 import { resolveCollectionMemberSubs } from '@/lib/engine/resolve';
-import type { Profile, ProxyGroup, Rule, Subscription } from '@/schemas';
+import type { Profile } from '@/schemas/profile';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
+import type { Subscription } from '@/schemas/subscription';
 
 export interface SpxQuarantineSummary {
   sourceName: string;

@@ -1,20 +1,33 @@
 import {
+  getAnchorRulesCacheEntry,
   getHttpEtagEntry,
-  invalidateHttpEtagPrefix,
+  invalidateAnchorRulesEtags,
+  saveAnchorRulesCacheEntry,
   setHttpEtagEntry,
+  type RulePageEtagMeta,
 } from "./cache";
-import type { BackendTarget, BackendProfile, BackendRule } from "./messages";
+import { runWithConcurrency } from "./domain-tracker";
+import type {
+  BackendProfile,
+  BackendRule,
+  BackendTarget,
+  ExtensionBootstrap,
+} from "./messages";
 import type { Settings } from "./settings";
 import { isUuid, isValidUrl } from "./validation";
+
+export type { ExtensionBootstrap };
 
 const BACKEND_TIMEOUT_MS = 10_000;
 const MAX_GET_RETRIES = 2;
 const RETRY_BASE_DELAY_MS = 150;
+export const MAX_RETRY_AFTER_MS = 10_000;
+export const RULES_PAGE_CONCURRENCY = 4;
 const RETRYABLE_GET_STATUSES = new Set([429, 502, 503, 504]);
 
 const SCOPED_PATH_RE = /^\/api\/v1\/(?:rules|policies|anchors)(?:[/?]|$)/;
 const ETAG_CACHEABLE_PATH_RE =
-  /^\/api\/v1\/(?:profiles|policies|anchors|rules)(?:[/?]|$)/;
+  /^\/api\/v1\/(?:profiles|policies|anchors)(?:[/?]|$)/;
 
 export class BackendError extends Error {
   constructor(
@@ -90,10 +103,41 @@ function buildTimeoutSignal(
   return existing;
 }
 
+/**
+ * Parse an HTTP `Retry-After` header (RFC 9110 §10.2.3) supporting both
+ * non-negative integer seconds and HTTP-date formats, capped for popup UX.
+ * Returns `null` when missing or unparseable so callers fall back to backoff.
+ */
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  nowMs: number = Date.now(),
+  maxDelayMs: number = MAX_RETRY_AFTER_MS,
+): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+$/.test(trimmed)) {
+    const seconds = Number.parseInt(trimmed, 10);
+    if (!Number.isFinite(seconds)) return null;
+    return Math.min(maxDelayMs, Math.max(0, seconds * 1000));
+  }
+
+  const parsedDate = Date.parse(trimmed);
+  if (!Number.isNaN(parsedDate)) {
+    return Math.min(maxDelayMs, Math.max(0, parsedDate - nowMs));
+  }
+  return null;
+}
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => globalThis.setTimeout(resolve, ms));
+}
+
 function sleepWithJitter(attempt: number): Promise<void> {
   const base = RETRY_BASE_DELAY_MS * 2 ** attempt;
   const jitter = Math.floor(Math.random() * Math.max(25, base * 0.4));
-  return new Promise((resolve) => globalThis.setTimeout(resolve, base + jitter));
+  return sleepMs(base + jitter);
 }
 
 function isAbortOrTimeoutError(error: unknown): boolean {
@@ -120,8 +164,16 @@ async function fetchWithTimeoutAndRetry(
         attempt + 1 < maxAttempts &&
         RETRYABLE_GET_STATUSES.has(res.status)
       ) {
+        const retryAfterMs =
+          res.status === 429
+            ? parseRetryAfterMs(res.headers?.get?.("retry-after") ?? null)
+            : null;
         await res.body?.cancel().catch(() => undefined);
-        await sleepWithJitter(attempt);
+        if (retryAfterMs !== null) {
+          await sleepMs(retryAfterMs);
+        } else {
+          await sleepWithJitter(attempt);
+        }
         continue;
       }
       return res;
@@ -173,6 +225,25 @@ async function ensureProfileIdScopeCapability(
   }
 }
 
+async function parseJsonOrTextResponse(res: Response): Promise<unknown> {
+  const text = await res.text();
+  if (!text) return undefined;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+function throwForFailedResponse(res: Response, body: unknown): never {
+  const problem = (body as { detail?: string; title?: string }) ?? {};
+  throw new BackendError(
+    problem.detail ?? problem.title ?? `HTTP ${res.status}`,
+    res.status,
+    problem.detail,
+  );
+}
+
 async function rawCall<T>(
   settings: Settings,
   path: string,
@@ -209,22 +280,9 @@ async function rawCall<T>(
     return cached.body;
   }
 
-  const text = await res.text();
-  let body: unknown = undefined;
-  if (text) {
-    try {
-      body = JSON.parse(text);
-    } catch {
-      body = text;
-    }
-  }
+  const body = await parseJsonOrTextResponse(res);
   if (!res.ok) {
-    const problem = (body as { detail?: string; title?: string }) ?? {};
-    throw new BackendError(
-      problem.detail ?? problem.title ?? `HTTP ${res.status}`,
-      res.status,
-      problem.detail,
-    );
+    throwForFailedResponse(res, body);
   }
 
   if (useEtagCache) {
@@ -286,6 +344,162 @@ export function bindBackendTarget(
     profileId: target.profileId,
     profileName: target.profileName,
   };
+}
+
+type PersistedBootstrapBody = Omit<ExtensionBootstrap, "capabilities">;
+
+function unwrapBootstrapPayload(raw: unknown): ExtensionBootstrap | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const candidate =
+    obj.data && typeof obj.data === "object" && !Array.isArray(obj.data)
+      ? (obj.data as Record<string, unknown>)
+      : obj;
+  if (!Array.isArray(candidate.profiles)) return null;
+  return {
+    capabilities:
+      candidate.capabilities &&
+      typeof candidate.capabilities === "object" &&
+      !Array.isArray(candidate.capabilities)
+        ? (candidate.capabilities as ExtensionBootstrap["capabilities"])
+        : {},
+    profiles: candidate.profiles as BackendProfile[],
+    activeProfileId:
+      typeof candidate.activeProfileId === "string"
+        ? candidate.activeProfileId
+        : null,
+    policies: Array.isArray(candidate.policies)
+      ? (candidate.policies as string[])
+      : [],
+    anchors: Array.isArray(candidate.anchors)
+      ? (candidate.anchors as string[])
+      : [],
+    configVersion:
+      typeof candidate.configVersion === "number" ? candidate.configVersion : 0,
+  };
+}
+
+async function legacyExtensionBootstrap(
+  settings: Settings,
+  requestedProfileId?: string,
+): Promise<ExtensionBootstrap> {
+  const profiles = await backendProfiles(settings);
+  const matched = requestedProfileId
+    ? profiles.find(
+        (p) => p.id === requestedProfileId || p.name === requestedProfileId,
+      )
+    : profiles.find((p) => p.name === "default");
+
+  if (!matched) {
+    return {
+      capabilities: { profileIdScope: true },
+      profiles,
+      activeProfileId: null,
+      policies: [],
+      anchors: [],
+      configVersion: 0,
+    };
+  }
+
+  const scopedSettings: Settings = {
+    ...settings,
+    profileId: matched.id,
+    profileName: matched.name,
+  };
+  const [policies, anchors] = await Promise.all([
+    backendPolicies(scopedSettings),
+    backendAnchors(scopedSettings),
+  ]);
+  return {
+    capabilities: { profileIdScope: true },
+    profiles,
+    activeProfileId: matched.id,
+    policies,
+    anchors,
+    configVersion: 0,
+  };
+}
+
+/**
+ * Fetch capabilities, profiles, activeProfileId, policies, and anchors in a
+ * single conditional GET (`GET /api/v1/extension/bootstrap`).
+ *
+ * - Sends `If-None-Match` when a cached ETag exists; handles `304 Not Modified`.
+ * - NEVER persists `capabilities` into `chrome.storage.local` (fail-closed
+ *   downgrade protection).
+ * - Automatically falls back to the legacy `/meta -> /profiles -> /policies + /anchors`
+ *   chain when the server returns `404` (older backend compatibility).
+ */
+export async function getExtensionBootstrap(
+  settings: Settings,
+  profileId?: string,
+): Promise<ExtensionBootstrap> {
+  const { url, key } = ensureBackend(settings);
+  const requestedProfileId =
+    profileId !== undefined ? profileId || undefined : settings.profileId || undefined;
+  const path = requestedProfileId
+    ? `/api/v1/extension/bootstrap?profileId=${encodeURIComponent(requestedProfileId)}`
+    : "/api/v1/extension/bootstrap";
+
+  const cached = await getHttpEtagEntry<PersistedBootstrapBody>(url, path);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${key}`,
+    "X-Source": "extension",
+  };
+  if (cached?.etag) {
+    headers["If-None-Match"] = cached.etag;
+  }
+
+  const res = await fetchWithTimeoutAndRetry(
+    `${url}${path}`,
+    { credentials: "omit", headers },
+    "GET",
+  );
+
+  if (res.status === 404) {
+    await res.body?.cancel().catch(() => undefined);
+    return legacyExtensionBootstrap(settings, requestedProfileId);
+  }
+
+  const capMap = getOriginCapabilityMap();
+
+  if (res.status === 304 && cached) {
+    // Only bootstrap-capable servers return 304 for `/api/v1/extension/bootstrap`,
+    // and we only persist ETags for responses where `profileIdScope === true`.
+    capMap.set(url, Promise.resolve(true));
+    return {
+      capabilities: { profileIdScope: true },
+      ...cached.body,
+    };
+  }
+
+  const body = await parseJsonOrTextResponse(res);
+  if (!res.ok) {
+    throwForFailedResponse(res, body);
+  }
+
+  const parsed = unwrapBootstrapPayload(body);
+  if (!parsed) {
+    throw new BackendError("Invalid bootstrap payload from backend.");
+  }
+
+  const supported = parsed.capabilities?.profileIdScope === true;
+  if (!supported) {
+    capMap.delete(url);
+    throw new BackendError(
+      "服务器不支持 Profile ID 作用域，请先升级服务器。已停止规则写回。",
+    );
+  }
+  capMap.set(url, Promise.resolve(true));
+
+  const etag = res.headers?.get?.("etag");
+  if (etag) {
+    // Strip `capabilities` before writing to chrome.storage.local (security invariant).
+    const { capabilities: _stripped, ...persistable } = parsed;
+    await setHttpEtagEntry<PersistedBootstrapBody>(url, path, etag, persistable);
+  }
+
+  return parsed;
 }
 
 export async function backendProfiles(
@@ -376,44 +590,159 @@ interface RulePageResponse {
   meta: { total: number; configVersion: number };
 }
 
+interface FetchedRulePage {
+  offset: number;
+  body: RulePageResponse;
+  etag: string | null;
+  notModified: boolean;
+}
+
 export async function backendListRulesByAnchor(
   settings: Settings,
   anchor: string,
 ): Promise<BackendRule[]> {
-  const pageSize = 500;
-  const firstQs = new URLSearchParams({
-    anchor,
-    limit: String(pageSize),
-    offset: "0",
-  });
-  const first = await call<RulePageResponse>(settings, `/api/v1/rules?${firstQs}`);
-  const rules: BackendRule[] = [...first.data];
-  const version = first.meta.configVersion;
-  if (rules.length >= first.meta.total || first.data.length === 0) {
-    return rules;
+  const { url, key } = ensureBackend(settings);
+  if (!isUuid(settings.profileId)) {
+    throw new BackendError("请选择目标 Profile。");
   }
+  await ensureProfileIdScopeCapability(settings, url);
 
-  const remainingOffsets: number[] = [];
-  for (let offset = pageSize; offset < first.meta.total; offset += pageSize) {
-    remainingOffsets.push(offset);
-  }
-  const restPages = await Promise.all(
-    remainingOffsets.map((offset) => {
-      const qs = new URLSearchParams({
-        anchor,
-        limit: String(pageSize),
-        offset: String(offset),
-      });
-      return call<RulePageResponse>(settings, `/api/v1/rules?${qs}`);
-    }),
+  const pageSize = 500;
+  const cachedEntry = await getAnchorRulesCacheEntry(
+    url,
+    settings.profileId,
+    anchor,
   );
 
-  for (const page of restPages) {
-    if (page.meta.configVersion !== version) {
+  async function fetchRulesPage(
+    offset: number,
+    allowConditional: boolean,
+  ): Promise<FetchedRulePage> {
+    const qs = new URLSearchParams({
+      anchor,
+      limit: String(pageSize),
+      offset: String(offset),
+      profileId: settings.profileId,
+    });
+    const path = `/api/v1/rules?${qs}`;
+    const pageMeta = allowConditional
+      ? cachedEntry?.pages?.[String(offset)]
+      : undefined;
+    const canReuseCachedSlice = Boolean(
+      pageMeta &&
+        pageMeta.limit === pageSize &&
+        cachedEntry &&
+        cachedEntry.rules.length >= pageMeta.start + pageMeta.count,
+    );
+
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${key}`,
+      "X-Source": "extension",
+    };
+    if (canReuseCachedSlice && pageMeta?.etag) {
+      headers["If-None-Match"] = pageMeta.etag;
+    }
+
+    const res = await fetchWithTimeoutAndRetry(
+      `${url}${path}`,
+      { credentials: "omit", headers },
+      "GET",
+    );
+
+    if (res.status === 304 && canReuseCachedSlice && pageMeta && cachedEntry) {
+      return {
+        offset,
+        body: {
+          data: cachedEntry.rules.slice(
+            pageMeta.start,
+            pageMeta.start + pageMeta.count,
+          ),
+          meta: {
+            total: pageMeta.total,
+            configVersion: pageMeta.configVersion,
+          },
+        },
+        etag: pageMeta.etag,
+        notModified: true,
+      };
+    }
+
+    const body = await parseJsonOrTextResponse(res);
+    if (!res.ok) {
+      throwForFailedResponse(res, body);
+    }
+
+    return {
+      offset,
+      body: body as RulePageResponse,
+      etag: res.headers?.get?.("etag") ?? null,
+      notModified: false,
+    };
+  }
+
+  const first = await fetchRulesPage(0, true);
+  const version = first.body.meta.configVersion;
+  const allPages: FetchedRulePage[] = [first];
+
+  if (
+    first.body.data.length < first.body.meta.total &&
+    first.body.data.length > 0
+  ) {
+    const remainingOffsets: number[] = [];
+    for (
+      let offset = pageSize;
+      offset < first.body.meta.total;
+      offset += pageSize
+    ) {
+      remainingOffsets.push(offset);
+    }
+
+    const cachedVersionMatches =
+      cachedEntry?.pages?.["0"]?.configVersion === version;
+    const restPages = await runWithConcurrency(
+      remainingOffsets,
+      RULES_PAGE_CONCURRENCY,
+      (offset) => fetchRulesPage(offset, cachedVersionMatches),
+    );
+    allPages.push(...restPages);
+  }
+
+  const rules: BackendRule[] = [];
+  const nextPages: Record<string, RulePageEtagMeta> = {};
+  let anyModified = false;
+
+  for (const page of allPages) {
+    if (page.body.meta.configVersion !== version) {
       throw new BackendError("规则在读取期间发生变化，请重试。");
     }
-    rules.push(...page.data);
+    if (!page.notModified) anyModified = true;
+    const start = rules.length;
+    rules.push(...page.body.data);
+    if (page.etag) {
+      nextPages[String(page.offset)] = {
+        etag: page.etag,
+        offset: page.offset,
+        limit: pageSize,
+        start,
+        count: page.body.data.length,
+        total: page.body.meta.total,
+        configVersion: page.body.meta.configVersion,
+      };
+    }
   }
+
+  // Persist ONE canonical copy under `pm.rules.v2:<origin>:<profileId>:<anchor>`
+  // with compact per-page ETag metadata (zero duplication with `pm.etag.v2:*`).
+  if (anyModified || !cachedEntry) {
+    await saveAnchorRulesCacheEntry(
+      url,
+      settings.profileId,
+      anchor,
+      rules,
+      nextPages,
+    );
+  }
+
   return rules;
 }
 
@@ -424,7 +753,10 @@ export async function backendDeleteRule(
   await call<unknown>(settings, `/api/v1/rules/${encodeURIComponent(ruleId)}`, {
     method: "DELETE",
   });
-  await invalidateHttpEtagPrefix(ensureBackend(settings).url, "/api/v1/rules");
+  await invalidateAnchorRulesEtags(
+    ensureBackend(settings).url,
+    settings.profileId,
+  );
 }
 
 export async function backendCreateRule(
@@ -442,7 +774,10 @@ export async function backendCreateRule(
     method: "POST",
     body: JSON.stringify(rule),
   });
-  await invalidateHttpEtagPrefix(ensureBackend(settings).url, "/api/v1/rules");
+  await invalidateAnchorRulesEtags(
+    ensureBackend(settings).url,
+    settings.profileId,
+  );
   return res.data;
 }
 
@@ -477,7 +812,10 @@ export async function backendCreateRulesBatch(
     method: "POST",
     body: JSON.stringify({ ops }),
   });
-  await invalidateHttpEtagPrefix(ensureBackend(settings).url, "/api/v1/rules");
+  await invalidateAnchorRulesEtags(
+    ensureBackend(settings).url,
+    settings.profileId,
+  );
   const outcomes = res.results.map((r) => {
     if (r.status >= 200 && r.status < 300 && r.data?.id) {
       return { status: "ok" as const, ruleId: r.data.id };

@@ -19,13 +19,7 @@ import {
   commitUnderPipelineGate,
   consumingProfilesOfCollection,
 } from '@/lib/services/nodePipelineSaveGate';
-import {
-  CollectionCreateSchema,
-  CollectionUpdateSchema,
-  type Collection,
-  type CollectionCreate,
-  type CollectionUpdate,
-} from '@/schemas';
+import { CollectionCreateSchema, CollectionUpdateSchema, type Collection, type CollectionCreate, type CollectionUpdate } from '@/schemas/collection';
 
 /**
  * Collection fields that change the rendered output of consuming profiles

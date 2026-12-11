@@ -1,7 +1,7 @@
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { safeFetchText } from '@/lib/net/safeFetch';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
 

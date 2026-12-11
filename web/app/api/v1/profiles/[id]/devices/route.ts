@@ -1,7 +1,11 @@
+import { weakEtagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
+import { runWithKnownConfigVersion } from '@/lib/redis/l1EntityCache';
+import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { createDevice, listProfileDevices, publicDevice } from '@/lib/services/deviceService';
-import { DeviceCreateSchema } from '@/schemas';
+import { versionedRead } from '@/lib/services/versionedRead';
+import { DeviceCreateSchema } from '@/schemas/device';
 
 export const dynamic = 'force-dynamic';
 
@@ -12,10 +16,34 @@ type Ctx = RouteContext<'/api/v1/profiles/[id]/devices'>;
  * 列表返回完整 base_patch —— 管理界面要按键渲染差异卡片。补丁里的敏感值只在
  * **审计快照**里掩码，这里不掩：掩了用户就没法在设备详情页看到并修改自己写的值。
  */
-export const GET = withProblemDetails(async (_request: Request, ctx: Ctx) => {
+export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
   const { id } = await ctx.params;
-  const data = (await listProfileDevices(id)).map(publicDevice);
-  return Response.json({ data, meta: { total: data.length } });
+  const ifNoneMatch = request?.headers.get('if-none-match') ?? null;
+  const version = await getConfigVersion();
+  const initialEtag = `W/"v${version}-devices-${id}"`;
+  if (ifNoneMatch && weakEtagMatches(ifNoneMatch, initialEtag)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ETag: initialEtag, 'Cache-Control': 'private, no-cache' },
+    });
+  }
+  const { data: initial, scope } = await runWithKnownConfigVersion(version, async () =>
+    (await listProfileDevices(id)).map(publicDevice),
+  );
+  if (!scope.versionDrifted) {
+    return Response.json(
+      { data: initial, meta: { total: initial.length } },
+      { headers: { ETag: initialEtag, 'Cache-Control': 'private, no-cache' } },
+    );
+  }
+  const { data, configVersion } = await versionedRead(async () =>
+    (await listProfileDevices(id)).map(publicDevice),
+  );
+  const etag = `W/"v${configVersion}-devices-${id}"`;
+  return Response.json(
+    { data, meta: { total: data.length } },
+    { headers: { ETag: etag, 'Cache-Control': 'private, no-cache' } },
+  );
 });
 
 export const POST = withProblemDetails(async (request: Request, ctx: Ctx) => {

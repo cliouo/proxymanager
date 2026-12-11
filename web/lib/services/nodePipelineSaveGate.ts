@@ -26,7 +26,9 @@ import {
   type OrdinalPlanningSession,
   type OrdinalReservationPlan,
 } from '@/lib/services/nodeOrdinalService';
-import type { Collection, Profile, Subscription } from '@/schemas';
+import type { Collection } from '@/schemas/collection';
+import type { Profile } from '@/schemas/profile';
+import type { Subscription } from '@/schemas/subscription';
 
 /**
  * Whether a collection includes the subscription — explicit id or tag match,
@@ -168,6 +170,7 @@ export async function preflightPipelineSave(plan: PipelineSavePlan): Promise<Pip
         ordinalPlanningSession,
         sharedLibraries,
         subscriptionSnapshot,
+        ...(plan.candidateSubscriptions ? { loadAllSubscriptions: true } : {}),
         ...(plan.contentOverrides ? { contentOverrides: plan.contentOverrides } : {}),
       },
     ).catch((error: unknown) => {

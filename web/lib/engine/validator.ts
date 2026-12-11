@@ -1,4 +1,5 @@
-import type { BaseOrphan, BaseValidationResult, Rule } from '@/schemas';
+import type { BaseOrphan, BaseValidationResult } from '@/schemas/base';
+import type { Rule } from '@/schemas/rule';
 import { mergePolicyUniverse, type ParsedBase } from './parser';
 
 export function validateBase(

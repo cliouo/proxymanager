@@ -1,6 +1,6 @@
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import {
   executeLegacyChainProfileRepair,

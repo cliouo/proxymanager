@@ -1,6 +1,8 @@
 import { mergePolicyUniverse } from '@/lib/engine/parser';
+import { weakEtagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
+import { runWithKnownConfigVersion } from '@/lib/redis/l1EntityCache';
 import {
   getBase,
   getBaseMeta,
@@ -13,36 +15,38 @@ import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import { computeEtag, parseAndValidate } from '@/lib/services/baseService';
 import { preflightProfileConfig } from '@/lib/services/configPreflight';
-import { BaseUpdateRequestSchema } from '@/schemas';
+import { BaseUpdateRequestSchema } from '@/schemas/base';
 
 export const dynamic = 'force-dynamic';
 
-function weakEtagMatches(ifNoneMatch: string | null, etag: string): boolean {
-  if (!ifNoneMatch) return false;
-  const target = etag.replace(/^W\//, '');
-  return ifNoneMatch.split(',').some((part) => part.trim().replace(/^W\//, '') === target);
-}
-
 export const GET = withProblemDetails(async (request: Request) => {
-  const { id: profileId } = await resolveScopeProfile(request);
-  const ifNoneMatch = request.headers.get('if-none-match');
-  if (ifNoneMatch) {
-    const [meta, version] = await Promise.all([getBaseMeta(profileId), getConfigVersion()]);
-    if (meta) {
-      const etag = `W/"${meta.etag}-v${version}"`;
-      if (weakEtagMatches(ifNoneMatch, etag)) {
-        return new Response(null, {
-          status: 304,
-          headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
-        });
-      }
-    }
-  }
-  const [base, groups, version] = await Promise.all([
-    getBase(profileId),
-    listProxyGroups(profileId),
+  const [{ id: profileId }, version] = await Promise.all([
+    resolveScopeProfile(request),
     getConfigVersion(),
   ]);
+  const ifNoneMatch = request.headers.get('if-none-match');
+  const { data: result } = await runWithKnownConfigVersion(version, async () => {
+    if (ifNoneMatch) {
+      const meta = await getBaseMeta(profileId);
+      if (meta) {
+        const etag = `W/"${meta.etag}-v${version}"`;
+        if (weakEtagMatches(ifNoneMatch, etag)) {
+          return { notModified: true as const, etag };
+        }
+      }
+    }
+    const [base, groups] = await Promise.all([getBase(profileId), listProxyGroups(profileId)]);
+    return { notModified: false as const, base, groups };
+  });
+
+  if (result.notModified) {
+    return new Response(null, {
+      status: 304,
+      headers: { ETag: result.etag, 'Cache-Control': 'private, no-cache' },
+    });
+  }
+
+  const { base, groups } = result;
   if (!base) {
     throw ProblemDetailsError.notFound('Base config has not been initialized yet.');
   }

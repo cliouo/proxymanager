@@ -15,7 +15,7 @@ import {
 } from '@/lib/services/pipelinePreview';
 import { getCollection } from '@/lib/services/collectionService';
 import { listSubscriptions } from '@/lib/services/subscriptionService';
-import { isActiveCurrentRenameTemplateOperator, OperatorListSchema } from '@/schemas';
+import { isActiveCurrentRenameTemplateOperator, OperatorListSchema } from '@/schemas/operator';
 
 export const dynamic = 'force-dynamic';
 

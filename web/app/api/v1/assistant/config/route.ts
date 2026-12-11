@@ -9,7 +9,7 @@
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getAssistantConfig, setAssistantConfig } from '@/lib/repos/assistantConfigRepo';
-import { AssistantConfigSchema, AssistantConfigUpdateSchema } from '@/schemas';
+import { AssistantConfigSchema, AssistantConfigUpdateSchema } from '@/schemas/assistant';
 
 export const dynamic = 'force-dynamic';
 

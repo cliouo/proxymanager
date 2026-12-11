@@ -32,7 +32,8 @@ import {
 } from '@/lib/services/baseService';
 import { resolveSubscriptionForPreflight } from '@/lib/services/configPreflight';
 import { commitAtomicProfileConfig } from '@/lib/services/profileAtomicCommitService';
-import { mergeWithTemplate, type ProxyGroup, type ProxyGroupTemplate, type Rule } from '@/schemas';
+import { mergeWithTemplate, type ProxyGroup, type ProxyGroupTemplate } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 export const BUILTIN_DIRECT = 'DIRECT';
 const SAFE_DIRECT_FIELDS = new Set(['name', 'type', 'udp']);

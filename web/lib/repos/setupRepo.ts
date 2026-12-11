@@ -2,14 +2,11 @@ import { getRedis } from '@/lib/redis/client';
 import { ConfigPreflightUnavailableError } from '@/lib/config/errors';
 import { REDIS_KEYS } from '@/lib/redis/keys';
 import type { BaseMeta } from '@/lib/repos/baseRepo';
-import {
-  AuditEventSchema,
-  SetupProvenanceSchema,
-  type Profile,
-  type ProxyGroup,
-  type Rule,
-  type SetupProvenance,
-} from '@/schemas';
+import { AuditEventSchema } from '@/schemas/audit';
+import { SetupProvenanceSchema, type SetupProvenance } from '@/schemas/setup';
+import type { Profile } from '@/schemas/profile';
+import type { ProxyGroup } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 type RedisStorageType = 'none' | 'string' | 'hash' | 'zset' | 'list' | 'set' | 'stream';
 

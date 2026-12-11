@@ -39,6 +39,8 @@ export function nodeExportResponse(
   let exportedCount: number;
   let serializeSkipped = 0;
 
+  // Keep `result.yaml` untouched on the `base64` path: `NodeExportResult.yaml`
+  // is a lazy getter so `?format=base64` skips `yaml.stringify` completely.
   if (format === 'base64') {
     const sub = buildBase64Subscription(result.proxies);
     if (sub.lineCount === 0 && result.proxyCount > 0) {

@@ -1,5 +1,5 @@
 import { buildRawScope } from '@/lib/proxies/handleScopes';
-import { NamingAuditEventSchema, type AuditEvent } from '@/schemas';
+import { NamingAuditEventSchema, type AuditEvent } from '@/schemas/audit';
 import { GLOBAL_NAMING_SCOPE_ID } from '@/lib/services/namingTargetScope';
 
 /**

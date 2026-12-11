@@ -64,6 +64,13 @@ export const REDIS_KEYS = {
    */
   fetchCache: (cacheKey: string): string => `fetch-cache:${cacheKey}`,
   /**
+   * Lightweight atomic metadata sibling for `fetch-cache:{cacheKey}` written
+   * and expired in lockstep (exact same EX TTL) via MULTI/EXEC and deleted
+   * together on `deleteFetchCache`. Enables 1-RTT dependency-stamped render
+   * artifact validation without reading full subscription payloads.
+   */
+  fetchCacheMeta: (cacheKey: string): string => `fetch-cache-meta:${cacheKey}`,
+  /**
    * Aggregated subscription collections. Hash keyed by collection id.
    */
   collections: 'collections',
@@ -174,6 +181,21 @@ export const REDIS_KEYS = {
    */
   deviceRenderCache: (profile: string, deviceId: string): string =>
     `render:${profile}:device:${deviceId}`,
+  /**
+   * Dependency-stamped render artifact manifest for a specific
+   * `(profileId, variantHash)`. Validated on every hit against live
+   * `config:version`, `node-ordinal-generation`, deploy/env stamp, `origin`,
+   * and every bound remote subscription's `fetch-cache-meta:{k}`.
+   */
+  renderManifest: (profileId: string, variantHash: string): string =>
+    `render-manifest:${profileId}:${variantHash}`,
+  /**
+   * Rendered artifact body + headers addressed by `(profileId, variantHash, etag)`.
+   * Always written before (or atomically with) `renderManifest` so a live
+   * manifest never references a missing body.
+   */
+  renderArtifact: (profileId: string, variantHash: string, etag: string): string =>
+    `render-artifact:${profileId}:${variantHash}:${etag}`,
   /**
    * Rule-set content, split out of the `rule-sets` hash. The hash field keeps
    * only the meta record (content stored as ''); the potentially huge body

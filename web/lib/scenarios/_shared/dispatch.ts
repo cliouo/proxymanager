@@ -19,7 +19,7 @@ import { auditedMutation, type OperationIdentity } from '@/lib/repos/auditedMuta
 import { getRule as getRuleRepo, listRules as listRulesRepo } from '@/lib/repos/rulesRepo';
 import { preflightAndCommitProfileChanges } from '@/lib/services/profileConfigMutationService';
 import { computeNextRank } from '@/lib/services/rulesService';
-import type { AuditEvent } from '@/schemas';
+import type { AuditEvent } from '@/schemas/audit';
 import { getScenario } from '../registry';
 import { createBaseStore } from './baseMutator';
 import { createTaxonomyStore } from './GroupTaxonomy';

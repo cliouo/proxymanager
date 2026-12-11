@@ -19,7 +19,7 @@ function profileSection(section: string, profile: Profile): Plan {
   const id = profile.id;
   switch (section) {
     case '':
-      return [queries.dashboard(id), queries.groups(id), queries.devices(id)];
+      return [queries.workspace(id)];
     case 'groups':
       return [queries.groups(id), queries.templates(), queries.ruleSummary(id)];
     case 'rules':

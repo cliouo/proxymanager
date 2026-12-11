@@ -40,8 +40,36 @@ export interface ComboOption {
   disabled?: boolean;
 }
 
+export const MAX_VISIBLE_COMBO_OPTIONS = 100;
+
 function optionText(option: ComboOption): string {
   return typeof option.label === 'string' && option.label ? option.label : option.value;
+}
+
+function matchesOptionQuery(option: ComboOption, needle: string): boolean {
+  if (!needle) return true;
+  if (optionText(option).toLowerCase().includes(needle)) return true;
+  if (option.value.toLowerCase().includes(needle)) return true;
+  if (option.keywords?.some((k) => k.toLowerCase().includes(needle))) return true;
+  return false;
+}
+
+function filterAndCapOptions(options: ComboOption[], query: string): { visible: ComboOption[]; totalMatches: number } {
+  const needle = query.trim().toLowerCase();
+  if (!needle) {
+    return {
+      visible: options.length > MAX_VISIBLE_COMBO_OPTIONS ? options.slice(0, MAX_VISIBLE_COMBO_OPTIONS) : options,
+      totalMatches: options.length,
+    };
+  }
+  const visible: ComboOption[] = [];
+  let totalMatches = 0;
+  for (const option of options) {
+    if (!matchesOptionQuery(option, needle)) continue;
+    totalMatches++;
+    if (visible.length < MAX_VISIBLE_COMBO_OPTIONS) visible.push(option);
+  }
+  return { visible, totalMatches };
 }
 
 function groupOptions(options: ComboOption[]) {
@@ -105,11 +133,21 @@ export function Combobox({
   'aria-label': ariaLabel,
 }: ComboboxProps) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
+  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const selected = options.find((o) => o.value === value);
-  const grouped = useMemo(() => groupOptions(options), [options]);
+  const optionByValue = useMemo(() => {
+    const map = new Map<string, ComboOption>();
+    for (const option of options) map.set(option.value, option);
+    return map;
+  }, [options]);
+  const selected = value ? optionByValue.get(value) : undefined;
   const trimmed = query.trim();
-  const showCustom = Boolean(allowCustom && trimmed && !options.some((o) => o.value === trimmed));
+  const showCustom = Boolean(allowCustom && trimmed && !optionByValue.has(trimmed));
+  const { grouped, totalMatches } = useMemo(() => {
+    if (!open) return { grouped: [] as Array<[string, ComboOption[]]>, totalMatches: 0 };
+    const { visible, totalMatches: count } = filterAndCapOptions(options, query);
+    return { grouped: groupOptions(visible), totalMatches: count };
+  }, [open, options, query]);
 
   const dataItems = useMemo(
     () =>
@@ -133,7 +171,7 @@ export function Combobox({
         if (next !== null) onChange(next);
       }}
       itemToLabel={(v) => {
-        const match = options.find((o) => o.value === v);
+        const match = optionByValue.get(v);
         return match ? optionText(match) : v;
       }}
       allowCustomValue={allowCustom}
@@ -146,6 +184,7 @@ export function Combobox({
           details.cancel();
           return;
         }
+        setOpen(next);
         if (next) setQuery('');
       }}
       onOpenChangeComplete={(next) => {
@@ -194,7 +233,7 @@ export function Combobox({
           <ComboboxEmpty className="px-2 py-6 text-center text-xs text-ink-3 empty:p-0">{emptyText}</ComboboxEmpty>
         )}
         <ComboboxList className="max-h-[300px] overflow-y-auto p-1">
-          {showCustom && (
+          {open && showCustom && (
             <ComboboxItem
               value={trimmed}
               label={trimmed}
@@ -204,13 +243,37 @@ export function Combobox({
               {customLabel ? customLabel(trimmed) : <>使用「{trimmed}」</>}
             </ComboboxItem>
           )}
-          {grouped.map(([group, items]) =>
-            group ? (
-              <ComboboxGroup key={group}>
-                <ComboboxGroupLabel className="px-2 pb-1 pt-2 text-[11px] font-medium text-ink-3">
-                  {group}
-                </ComboboxGroupLabel>
-                {items.map((option) => (
+          {open &&
+            grouped.map(([group, items]) =>
+              group ? (
+                <ComboboxGroup key={group}>
+                  <ComboboxGroupLabel className="px-2 pb-1 pt-2 text-[11px] font-medium text-ink-3">
+                    {group}
+                  </ComboboxGroupLabel>
+                  {items.map((option) => (
+                    <ComboboxItem
+                      key={option.value}
+                      value={option.value}
+                      label={optionText(option)}
+                      keywords={option.keywords}
+                      disabled={option.disabled}
+                      className="flex min-h-8 cursor-default items-center gap-2 rounded-md px-2 py-1 text-sm text-ink data-disabled:text-ink-4 data-highlighted:bg-surface-2"
+                    >
+                      {option.icon}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate">{option.label ?? option.value}</span>
+                        {option.description && (
+                          <span className="block truncate text-[11px] text-ink-3">{option.description}</span>
+                        )}
+                      </span>
+                      <ComboboxItemIndicator className="shrink-0 text-accent">
+                        <Check size={14} aria-hidden="true" />
+                      </ComboboxItemIndicator>
+                    </ComboboxItem>
+                  ))}
+                </ComboboxGroup>
+              ) : (
+                items.map((option) => (
                   <ComboboxItem
                     key={option.value}
                     value={option.value}
@@ -230,33 +293,15 @@ export function Combobox({
                       <Check size={14} aria-hidden="true" />
                     </ComboboxItemIndicator>
                   </ComboboxItem>
-                ))}
-              </ComboboxGroup>
-            ) : (
-              items.map((option) => (
-                <ComboboxItem
-                  key={option.value}
-                  value={option.value}
-                  label={optionText(option)}
-                  keywords={option.keywords}
-                  disabled={option.disabled}
-                  className="flex min-h-8 cursor-default items-center gap-2 rounded-md px-2 py-1 text-sm text-ink data-disabled:text-ink-4 data-highlighted:bg-surface-2"
-                >
-                  {option.icon}
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate">{option.label ?? option.value}</span>
-                    {option.description && (
-                      <span className="block truncate text-[11px] text-ink-3">{option.description}</span>
-                    )}
-                  </span>
-                  <ComboboxItemIndicator className="shrink-0 text-accent">
-                    <Check size={14} aria-hidden="true" />
-                  </ComboboxItemIndicator>
-                </ComboboxItem>
-              ))
-            ),
-          )}
+                ))
+              ),
+            )}
         </ComboboxList>
+        {open && totalMatches > MAX_VISIBLE_COMBO_OPTIONS && (
+          <div className="border-t border-line px-2.5 py-1.5 text-center text-[11px] text-ink-3">
+            显示前 {MAX_VISIBLE_COMBO_OPTIONS} / {totalMatches} 项，输入关键词以筛选
+          </div>
+        )}
       </ComboboxContent>
     </UiCombobox>
   );
@@ -298,13 +343,23 @@ export function MultiCombobox({
   'aria-label': ariaLabel,
 }: MultiComboboxProps) {
   const [button, setButton] = useState<HTMLButtonElement | null>(null);
+  const [open, setOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const grouped = useMemo(() => groupOptions(options), [options]);
-  const selected = new Set(value);
+  const optionByValue = useMemo(() => {
+    const map = new Map<string, ComboOption>();
+    for (const option of options) map.set(option.value, option);
+    return map;
+  }, [options]);
+  const selected = useMemo(() => new Set(value), [value]);
   const trimmed = query.trim();
   const showCustom = Boolean(
-    allowCustom && trimmed && !options.some((o) => o.value === trimmed) && !selected.has(trimmed),
+    allowCustom && trimmed && !optionByValue.has(trimmed) && !selected.has(trimmed),
   );
+  const { grouped, totalMatches } = useMemo(() => {
+    if (!open) return { grouped: [] as Array<[string, ComboOption[]]>, totalMatches: 0 };
+    const { visible, totalMatches: count } = filterAndCapOptions(options, query);
+    return { grouped: groupOptions(visible), totalMatches: count };
+  }, [open, options, query]);
 
   const dataItems = useMemo(
     () =>
@@ -327,7 +382,7 @@ export function MultiCombobox({
   return (
     <div className={cn('flex flex-wrap items-center gap-1.5', className)}>
       {value.map((item) => {
-        const option = options.find((o) => o.value === item);
+        const option = optionByValue.get(item);
         return (
           <span
             key={item}
@@ -356,7 +411,7 @@ export function MultiCombobox({
           value={value}
           onValueChange={(next) => onChange(next)}
           itemToLabel={(v) => {
-            const match = options.find((o) => o.value === v);
+            const match = optionByValue.get(v);
             return match ? optionText(match) : v;
           }}
           allowCustomValue={allowCustom}
@@ -368,6 +423,7 @@ export function MultiCombobox({
               details.cancel();
               return;
             }
+            setOpen(next);
             if (next) setQuery('');
           }}
           onOpenChangeComplete={(next) => {
@@ -411,7 +467,7 @@ export function MultiCombobox({
               <ComboboxEmpty className="px-2 py-6 text-center text-xs text-ink-3 empty:p-0">{emptyText}</ComboboxEmpty>
             )}
             <ComboboxList className="max-h-[300px] overflow-y-auto p-1">
-              {showCustom && (
+              {open && showCustom && (
                 <ComboboxItem
                   value={trimmed}
                   label={trimmed}
@@ -421,13 +477,45 @@ export function MultiCombobox({
                   添加「{trimmed}」
                 </ComboboxItem>
               )}
-              {grouped.map(([group, items]) =>
-                group ? (
-                  <ComboboxGroup key={group}>
-                    <ComboboxGroupLabel className="px-2 pb-1 pt-2 text-[11px] font-medium text-ink-3">
-                      {group}
-                    </ComboboxGroupLabel>
-                    {items.map((option) => {
+              {open &&
+                grouped.map(([group, items]) =>
+                  group ? (
+                    <ComboboxGroup key={group}>
+                      <ComboboxGroupLabel className="px-2 pb-1 pt-2 text-[11px] font-medium text-ink-3">
+                        {group}
+                      </ComboboxGroupLabel>
+                      {items.map((option) => {
+                        const checked = selected.has(option.value);
+                        return (
+                          <ComboboxItem
+                            key={option.value}
+                            value={option.value}
+                            label={optionText(option)}
+                            keywords={option.keywords}
+                            disabled={option.disabled}
+                            className="flex min-h-8 cursor-default items-center gap-2 rounded-md px-2 py-1 text-sm text-ink data-disabled:text-ink-4 data-highlighted:bg-surface-2"
+                          >
+                            <span
+                              className={cn(
+                                'flex size-4 shrink-0 items-center justify-center rounded-[5px] border',
+                                checked ? 'border-accent bg-accent text-accent-ink' : 'border-line-strong bg-surface',
+                              )}
+                            >
+                              {checked && <Check size={11} strokeWidth={3} />}
+                            </span>
+                            {option.icon}
+                            <span className="min-w-0 flex-1">
+                              <span className="block truncate">{option.label ?? option.value}</span>
+                              {option.description && (
+                                <span className="block truncate text-[11px] text-ink-3">{option.description}</span>
+                              )}
+                            </span>
+                          </ComboboxItem>
+                        );
+                      })}
+                    </ComboboxGroup>
+                  ) : (
+                    items.map((option) => {
                       const checked = selected.has(option.value);
                       return (
                         <ComboboxItem
@@ -455,41 +543,15 @@ export function MultiCombobox({
                           </span>
                         </ComboboxItem>
                       );
-                    })}
-                  </ComboboxGroup>
-                ) : (
-                  items.map((option) => {
-                    const checked = selected.has(option.value);
-                    return (
-                      <ComboboxItem
-                        key={option.value}
-                        value={option.value}
-                        label={optionText(option)}
-                        keywords={option.keywords}
-                        disabled={option.disabled}
-                        className="flex min-h-8 cursor-default items-center gap-2 rounded-md px-2 py-1 text-sm text-ink data-disabled:text-ink-4 data-highlighted:bg-surface-2"
-                      >
-                        <span
-                          className={cn(
-                            'flex size-4 shrink-0 items-center justify-center rounded-[5px] border',
-                            checked ? 'border-accent bg-accent text-accent-ink' : 'border-line-strong bg-surface',
-                          )}
-                        >
-                          {checked && <Check size={11} strokeWidth={3} />}
-                        </span>
-                        {option.icon}
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate">{option.label ?? option.value}</span>
-                          {option.description && (
-                            <span className="block truncate text-[11px] text-ink-3">{option.description}</span>
-                          )}
-                        </span>
-                      </ComboboxItem>
-                    );
-                  })
-                ),
-              )}
+                    })
+                  ),
+                )}
             </ComboboxList>
+            {open && totalMatches > MAX_VISIBLE_COMBO_OPTIONS && (
+              <div className="border-t border-line px-2.5 py-1.5 text-center text-[11px] text-ink-3">
+                显示前 {MAX_VISIBLE_COMBO_OPTIONS} / {totalMatches} 项，输入关键词以筛选
+              </div>
+            )}
           </ComboboxContent>
         </UiCombobox>
       )}

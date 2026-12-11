@@ -2,7 +2,7 @@ import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import { parseAndValidate } from '@/lib/services/baseService';
-import { BaseUpdateRequestSchema } from '@/schemas';
+import { BaseUpdateRequestSchema } from '@/schemas/base';
 
 export const dynamic = 'force-dynamic';
 

@@ -6,7 +6,8 @@ import {
   ConfigValidationError,
 } from '@/lib/config/errors';
 import { importManualSubscriptionContent } from '@/lib/services/subscriptionService';
-import { MAX_SUBSCRIPTION_CONTENT, type SubscriptionManualUpdateOrigin } from '@/schemas';
+import { MAX_SUBSCRIPTION_CONTENT } from '@/schemas/base';
+import type { SubscriptionManualUpdateOrigin } from '@/schemas/subscription';
 
 export const dynamic = 'force-dynamic';
 

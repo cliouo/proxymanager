@@ -17,7 +17,7 @@
  * handlers refuse with 409 if the live record moved past the snapshot.
  */
 
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { referencedProviderNamesInBaseYaml } from '@/lib/engine/renderer';
 import { getBase } from '@/lib/repos/baseRepo';
@@ -32,7 +32,7 @@ import {
   replaceRuleSet,
   restoreRuleSet,
 } from '@/lib/services/ruleSetService';
-import { RuleSetCreateSchema, RuleSetUpdateSchema, type RuleSet } from '@/schemas';
+import { RuleSetCreateSchema, RuleSetUpdateSchema, type RuleSet } from '@/schemas/ruleSet';
 import type { InverseHandler, OpHandler, Scenario } from '../_shared/types';
 
 /* ─── Op payload schemas ────────────────────────────────────────────── */

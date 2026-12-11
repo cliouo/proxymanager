@@ -1,9 +1,11 @@
 import { findDistributionIdentity } from '@/lib/repos/distributionIdentityRepo';
+import { createRouteDefer } from '@/lib/http/defer';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { guardSubToken } from '@/lib/http/subGuard';
 import { nodeExportResponse, parseNodeExportFormat } from '@/lib/http/providerResponse';
 import { exportSubscriptionNodes } from '@/lib/services/nodeExportService';
+import { resolveSubscriptionProxies } from '@/lib/services/subscriptionFetcher';
 import { getSubscription } from '@/lib/repos/subscriptionsRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 
@@ -40,9 +42,11 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
   }
 
   const noCache = new URL(request.url).searchParams.get('noCache') === '1';
+  const defer = createRouteDefer();
   const result = await exportSubscriptionNodes(sub, {
     noCache,
     ordinalConfigVersion: configVersion,
+    resolveSubscription: (s, opts) => resolveSubscriptionProxies(s, { ...opts, defer }),
   });
   if ((await getConfigVersion()) !== configVersion) {
     throw ProblemDetailsError.preconditionFailed('配置在生成订阅期间发生变化，请重试。');

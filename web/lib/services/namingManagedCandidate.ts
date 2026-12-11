@@ -24,7 +24,7 @@
  */
 
 import { buildOperatorSnapshot, type OperatorSnapshot } from '@/lib/repos/rawOperators';
-import type { Operator, StoredOperator } from '@/schemas';
+import type { Operator, StoredOperator } from '@/schemas/operator';
 import type { NodeFacts } from '@/lib/proxies/naming';
 
 /** The complete policy a managed rename-template row carries. */

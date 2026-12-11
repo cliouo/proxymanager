@@ -8,7 +8,7 @@ import { cn } from '@/ui/lib/cn';
 import { Button } from '@/ui/primitives';
 import { Page, PageHeader } from '@/ui/shell/page';
 import { useScope } from '@/ui/shell/scope';
-import { WorkspaceContext, type WorkspaceValue } from './context';
+import { WorkspaceContext, WorkspaceSelectionContext, type WorkspaceValue } from './context';
 import { CreateGroupDialog } from './create-dialog';
 import { useGroupBook, useNodeCatalog } from './data';
 import { GroupList } from './group-list';
@@ -86,7 +86,6 @@ export function GroupsWorkspace({ children }: { children: ReactNode }) {
       templates: templates.data,
       frontPools,
       brokenBindings,
-      selectedId,
       hrefFor,
       select,
       openCreate,
@@ -105,7 +104,6 @@ export function GroupsWorkspace({ children }: { children: ReactNode }) {
       templates.data,
       frontPools,
       brokenBindings,
-      selectedId,
       hrefFor,
       select,
       openCreate,
@@ -117,27 +115,29 @@ export function GroupsWorkspace({ children }: { children: ReactNode }) {
 
   return (
     <WorkspaceContext.Provider value={value}>
-      <Page width="wide">
-        <PageHeader
-          title="策略组"
-          documentTitle={selected ? `${selected.name} · 策略组` : '策略组'}
-          description="每个策略组是一条线路：规则把流量送上线路，线路再从成员里挑出具体节点。"
-          actions={
-            <Button icon={LayoutTemplate} onClick={() => setTemplatesOpen(true)}>
-              模版
-            </Button>
-          }
-          className={cn(selectedId && '@max-3xl/main:hidden')}
-        />
-        <div className={cn('grid items-start gap-6 @3xl/main:grid-cols-[340px_minmax(0,1fr)]', selectedId && '@max-3xl/main:pt-5')}>
-          <aside className={cn('min-w-0 @3xl/main:sticky @3xl/main:top-4', selectedId && '@max-3xl/main:hidden')}>
-            <GroupList />
-          </aside>
-          <div className="min-w-0">{children}</div>
-        </div>
-      </Page>
-      <CreateGroupDialog open={createOpen || wantsNew} onOpenChange={closeCreate} />
-      <TemplatesSheet open={templatesOpen} onOpenChange={setTemplatesOpen} />
+      <WorkspaceSelectionContext.Provider value={selectedId}>
+        <Page width="wide">
+          <PageHeader
+            title="策略组"
+            documentTitle={selected ? `${selected.name} · 策略组` : '策略组'}
+            description="每个策略组是一条线路：规则把流量送上线路，线路再从成员里挑出具体节点。"
+            actions={
+              <Button icon={LayoutTemplate} onClick={() => setTemplatesOpen(true)}>
+                模版
+              </Button>
+            }
+            className={cn(selectedId && '@max-3xl/main:hidden')}
+          />
+          <div className={cn('grid items-start gap-6 @3xl/main:grid-cols-[340px_minmax(0,1fr)]', selectedId && '@max-3xl/main:pt-5')}>
+            <aside className={cn('min-w-0 @3xl/main:sticky @3xl/main:top-4', selectedId && '@max-3xl/main:hidden')}>
+              <GroupList />
+            </aside>
+            <div className="min-w-0">{children}</div>
+          </div>
+        </Page>
+        <CreateGroupDialog open={createOpen || wantsNew} onOpenChange={closeCreate} />
+        <TemplatesSheet open={templatesOpen} onOpenChange={setTemplatesOpen} />
+      </WorkspaceSelectionContext.Provider>
     </WorkspaceContext.Provider>
   );
 }

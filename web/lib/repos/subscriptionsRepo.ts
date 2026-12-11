@@ -1,5 +1,12 @@
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
+import {
+  getKnownConfigVersion,
+  getL1EntityCacheStore,
+  markUntrackedVersionedRead,
+  parseConfigVersion,
+  readL1CachedEntity,
+} from '@/lib/redis/l1EntityCache';
 import { attachRawOperators, restoreRawOperators } from '@/lib/repos/rawOperators';
 import { encodeOrdinalReservationPlan } from '@/lib/repos/ordinalReservationCas';
 import { MAX_ORDINAL, MAX_TOTAL_ASSIGNMENTS } from '@/lib/repos/nodeOrdinalRepo';
@@ -9,7 +16,8 @@ import {
 } from '@/lib/repos/fetchCacheRepo';
 import { safeJsonStringify } from '@/lib/security/safeJson';
 import type { OrdinalReservationPlan } from '@/lib/services/nodeOrdinalService';
-import { MAX_SUBSCRIPTION_CONTENT, SubscriptionSchema, type Subscription, type SubscriptionTraffic } from '@/schemas';
+import { MAX_SUBSCRIPTION_CONTENT } from '@/schemas/base';
+import { SubscriptionSchema, type Subscription, type SubscriptionTraffic } from '@/schemas/subscription';
 
 /**
  * Subscription-specific, fail-first CAS.
@@ -450,15 +458,87 @@ function normalise(raw: unknown): Subscription | null {
   return rawOperators === undefined ? parsed.data : attachRawOperators(parsed.data, rawOperators);
 }
 
-async function listSubscriptionMetadata(): Promise<Subscription[]> {
-  const all = await getRedis().hgetall<Record<string, unknown>>(REDIS_KEYS.subscriptions);
-  if (!all) return [];
-  const out: Subscription[] = [];
-  for (const raw of Object.values(all)) {
-    const sub = normalise(raw);
-    if (sub) out.push(sub);
+interface CachedSubscriptions {
+  items: Subscription[];
+  rawOperatorsById: Record<string, unknown>;
+}
+
+function hydrateCachedSubscriptions(cached: CachedSubscriptions): Subscription[] {
+  return cached.items.map((item) => {
+    if (Object.prototype.hasOwnProperty.call(cached.rawOperatorsById, item.id)) {
+      return attachRawOperators(item, cached.rawOperatorsById[item.id]);
+    }
+    return item;
+  });
+}
+
+function matchesSubscriptionFilter(sub: Subscription, filter: SubscriptionFilter): boolean {
+  if (filter.ids?.has(sub.id)) return true;
+  if (filter.tags && filter.tags.size > 0 && Array.isArray(sub.tags)) {
+    for (const tag of sub.tags) {
+      if (filter.tags.has(tag)) return true;
+    }
   }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+  return false;
+}
+
+async function listSubscriptionMetadata(options?: {
+  knownVersion?: number;
+}): Promise<Subscription[]> {
+  const redis = getRedis();
+  const key = REDIS_KEYS.subscriptions;
+  const cached = await readL1CachedEntity<CachedSubscriptions, Record<string, unknown> | null>({
+    redis,
+    cacheKey: key,
+    knownVersion: options?.knownVersion,
+    pipelineCommand: 'hgetall',
+    enqueuePipeline: (pipe) => pipe.hgetall!(key),
+    directRead: () => redis.hgetall<Record<string, unknown>>(key),
+    parse: (all) => {
+      if (!all) return { items: [], rawOperatorsById: {} };
+      const items: Subscription[] = [];
+      const rawOperatorsById: Record<string, unknown> = {};
+      for (const raw of Object.values(all)) {
+        const parsed = SubscriptionSchema.safeParse(raw);
+        if (!parsed.success) {
+          const name = (raw as { name?: unknown })?.name;
+          console.warn(
+            `[subscriptionsRepo] skipping unparseable subscription${
+              typeof name === 'string' ? ` "${name}"` : ''
+            }: ${parsed.error.issues.map((i) => i.message).join('; ')}`,
+          );
+          continue;
+        }
+        items.push(parsed.data);
+        const rawOperators = (raw as { operators?: unknown })?.operators;
+        if (rawOperators !== undefined) {
+          rawOperatorsById[parsed.data.id] = rawOperators;
+        }
+      }
+      items.sort((a, b) => a.name.localeCompare(b.name));
+      return { items, rawOperatorsById };
+    },
+  });
+  return hydrateCachedSubscriptions(cached);
+}
+
+/** Lightweight existence check via HEXISTS (avoids HGETALL + body MGET on profile source checks). */
+export async function subscriptionExists(id: string): Promise<boolean> {
+  const redis = getRedis();
+  const knownVersion = getKnownConfigVersion();
+  if (knownVersion !== undefined && knownVersion > 0) {
+    const cached = getL1EntityCacheStore(redis).get<CachedSubscriptions>(
+      REDIS_KEYS.subscriptions,
+      knownVersion,
+    );
+    if (cached !== undefined) {
+      return cached.items.some((s) => s.id === id);
+    }
+  }
+  if (typeof (redis as { hexists?: unknown }).hexists === 'function') {
+    return (await redis.hexists(REDIS_KEYS.subscriptions, id)) === 1;
+  }
+  return (await redis.hget<unknown>(REDIS_KEYS.subscriptions, id)) !== null;
 }
 
 export interface SubscriptionFilter {
@@ -481,12 +561,39 @@ function rawMatchesFilter(fieldId: string, raw: unknown, filter: SubscriptionFil
 
 async function listFilteredSubscriptionMetadata(
   filter: SubscriptionFilter,
+  options?: { knownVersion?: number },
 ): Promise<Subscription[]> {
   const hasIds = Boolean(filter.ids && filter.ids.size > 0);
   const hasTags = Boolean(filter.tags && filter.tags.size > 0);
   if (!hasIds && !hasTags) return [];
 
   const redis = getRedis();
+  // Warm L1 shortcut: if the full metadata list is already cached at the live
+  // `config:version`, filter in-memory with zero HGET/HMGET/HGETALL and zero Zod CPU.
+  if (typeof (redis as { get?: unknown }).get === 'function') {
+    const store = getL1EntityCacheStore(redis);
+    const knownVersion = options?.knownVersion ?? getKnownConfigVersion();
+    if (knownVersion !== undefined && knownVersion > 0) {
+      const hit = store.get<CachedSubscriptions>(REDIS_KEYS.subscriptions, knownVersion);
+      if (hit !== undefined) {
+        return hydrateCachedSubscriptions(hit).filter((sub) =>
+          matchesSubscriptionFilter(sub, filter),
+        );
+      }
+    } else if (knownVersion === undefined && store.has(REDIS_KEYS.subscriptions)) {
+      const liveVersion = parseConfigVersion(await redis.get<unknown>(REDIS_KEYS.configVersion));
+      if (liveVersion !== null && liveVersion > 0) {
+        const hit = store.get<CachedSubscriptions>(REDIS_KEYS.subscriptions, liveVersion);
+        if (hit !== undefined) {
+          return hydrateCachedSubscriptions(hit).filter((sub) =>
+            matchesSubscriptionFilter(sub, filter),
+          );
+        }
+      }
+    }
+  }
+
+  markUntrackedVersionedRead();
   if (!hasTags && filter.ids) {
     const ids = [...filter.ids];
     let rows: unknown[];
@@ -519,12 +626,16 @@ async function listFilteredSubscriptionMetadata(
 }
 
 /** Full render inputs; only local records whose bodies have been split need hydration. */
-export async function listSubscriptions(filter?: SubscriptionFilter): Promise<Subscription[]> {
+export async function listSubscriptions(
+  filter?: SubscriptionFilter,
+  options?: { knownVersion?: number },
+): Promise<Subscription[]> {
   const subscriptions = filter
-    ? await listFilteredSubscriptionMetadata(filter)
-    : await listSubscriptionMetadata();
+    ? await listFilteredSubscriptionMetadata(filter, options)
+    : await listSubscriptionMetadata(options);
   const split = subscriptions.filter((sub) => sub.kind === 'local' && sub.content === undefined);
   if (split.length) {
+    markUntrackedVersionedRead();
     const bodies = await getRedis().mget<(string | null)[]>(
       ...split.map((sub) => REDIS_KEYS.subscriptionContent(sub.id)),
     );
@@ -554,7 +665,9 @@ export async function listSubscriptionSummaries(
       : `subscription-summaries:v1:${version}`;
     const cached = await redis.get<SubscriptionSummary[]>(key);
     if (Array.isArray(cached)) return cached;
-    const subscriptions = await (readStoredInfo ? listSubscriptions() : listSubscriptionMetadata());
+    const subscriptions = await (readStoredInfo
+      ? listSubscriptions(undefined, { knownVersion: version })
+      : listSubscriptionMetadata({ knownVersion: version }));
     const summaries: SubscriptionSummary[] = subscriptions.map((sub) => {
       const summary = { ...sub };
       delete summary.content;

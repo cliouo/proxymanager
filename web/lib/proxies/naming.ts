@@ -938,6 +938,12 @@ export interface FormatNodeOptions {
   compiledTokens?: TemplateToken[];
   /** Precomputed template field flags (paired with compiledTokens). */
   templateFlags?: { usesIndex: boolean; usesSource: boolean; usesTags: boolean; usesEmoji: boolean };
+  /**
+   * Cached non-info result of `recognizeName(name, recognitionRules, { computeAmbiguity: false })`
+   * hoisted from pass 1 of `applyRenameTemplate` so pass 2 avoids running full
+   * regex recognition twice per node.
+   */
+  preRecognized?: RecognizedName;
 }
 
 /** Escape a literal for safe use in a RegExp. */
@@ -1114,20 +1120,30 @@ export function formatNodeName(opts: FormatNodeOptions): string {
   // raw region alias would otherwise leave region null (the advisor's flag
   // case: raw 香港 01 with alias 香港 must keep its HK flag/region).
   // Route/vendor/rate/base always come from the stripped recognition.
-  const recognizedBase = recognizeName(
-    alias ? stripDelimited(recognitionName, alias) : recognitionName,
-    config.recognitionRules,
-    { detectInfo: false, computeAmbiguity: false },
-  );
-  const recognizedRaw = alias
-    ? recognizeName(recognitionName, config.recognitionRules, {
-        detectInfo: false,
-        computeAmbiguity: false,
-      })
-    : recognizedBase;
+  const cachedRaw =
+    !collisionSuffix && opts.preRecognized && !opts.preRecognized.info
+      ? opts.preRecognized
+      : undefined;
+  const strippedName = alias ? stripDelimited(recognitionName, alias) : recognitionName;
+  const recognizedRaw =
+    cachedRaw ??
+    (strippedName !== recognitionName
+      ? recognizeName(recognitionName, config.recognitionRules, {
+          detectInfo: false,
+          computeAmbiguity: false,
+        })
+      : undefined);
+  const recognizedBase =
+    strippedName === recognitionName && recognizedRaw !== undefined
+      ? recognizedRaw
+      : recognizeName(strippedName, config.recognitionRules, {
+          detectInfo: false,
+          computeAmbiguity: false,
+        });
+  const effectiveRaw = recognizedRaw ?? recognizedBase;
   const recognized = applyNodeRecognitionFacts(
     { ...recognizedBase, region: recognizedBase.region === 'CN' && cnFlagTextRegion(recognitionName)
-      ? recognizedRaw.region : recognizedBase.region ?? recognizedRaw.region },
+      ? effectiveRaw.region : recognizedBase.region ?? effectiveRaw.region },
     opts.facts,
   );
   opts.onRecognized?.({ region: recognized.region ?? undefined, tags: [...recognized.tags], rate: recognized.rate ?? undefined,
@@ -1480,6 +1496,7 @@ export function applyRenameTemplate(
     return ordinal;
   };
   const ordinals = new Map<number, number>();
+  const preRecognized: Array<RecognizedName | undefined> = new Array(list.length);
   list.forEach((p, i) => {
     const key = sourceOfProxy(p)?.key ?? '';
     let ordinal: number | null = null;
@@ -1493,9 +1510,9 @@ export function applyRenameTemplate(
       const name = typeof p.name === 'string' ? p.name : '';
       if (name !== '') {
         const rules = effectiveNodeRecognition(p, config.recognitionRules).rules;
-        const upstream = upstreamOrdinalOf(
-          recognizeName(name, rules, { computeAmbiguity: false }).base,
-        );
+        const recognized = recognizeName(name, rules, { computeAmbiguity: false });
+        if (!recognized.info) preRecognized[i] = recognized;
+        const upstream = upstreamOrdinalOf(recognized.base);
         if (upstream !== null && upstream > 0) ordinal = upstream;
       }
     }
@@ -1541,6 +1558,7 @@ export function applyRenameTemplate(
             facts: recognition.facts,
             compiledTokens,
             templateFlags,
+            preRecognized: preRecognized[i],
             onRecognized: (recognized) => { facts = recognized; },
           });
     candidates.push({ proxy: p, facts, name, formatted, changed: name !== '' && formatted !== name });
@@ -1666,30 +1684,33 @@ export function applyRenameTemplate(
     return c.facts ? mergeEnvelope(proxy, { renderedNaming: { facts: c.facts, template: config.template, tw2cn: config.tw2cn,
       sourceLabel: (config.sourceAliases?.[source?.key ?? ''] ?? source?.label)?.trim() } }) : proxy;
   });
-  const finalByIdentity = new Map<string | null, unknown>();
-  const identityCounts = new Map<string | null, number>();
-  for (const proxy of proxies) {
-    const identity = fingerprintOf(proxy) ?? nodeFingerprint(proxy);
-    identityCounts.set(identity, (identityCounts.get(identity) ?? 0) + 1);
+  let referenced = out;
+  if (out.some((proxy) => typeof proxy['dialer-proxy'] === 'string')) {
+    const finalByIdentity = new Map<string | null, unknown>();
+    const identityCounts = new Map<string | null, number>();
+    for (const proxy of proxies) {
+      const identity = fingerprintOf(proxy) ?? nodeFingerprint(proxy);
+      identityCounts.set(identity, (identityCounts.get(identity) ?? 0) + 1);
+    }
+    for (const proxy of out) {
+      const identity = fingerprintOf(proxy) ?? nodeFingerprint(proxy);
+      if (identity !== null && identityCounts.get(identity) === 1) finalByIdentity.set(identity, proxy.name);
+    }
+    const targetsByName = new Map<string, Set<unknown>>();
+    for (const proxy of proxies) {
+      if (typeof proxy.name !== 'string') continue;
+      const targets = targetsByName.get(proxy.name) ?? new Set();
+      targets.add(finalByIdentity.get(fingerprintOf(proxy) ?? nodeFingerprint(proxy)));
+      targetsByName.set(proxy.name, targets);
+    }
+    referenced = out.map((proxy) => {
+      const target = proxy['dialer-proxy'];
+      if (typeof target !== 'string') return proxy;
+      const names = targetsByName.get(target);
+      const next = names?.size === 1 ? [...names][0] : undefined;
+      return typeof next === 'string' && next !== target ? { ...proxy, 'dialer-proxy': next } : proxy;
+    });
   }
-  for (const proxy of out) {
-    const identity = fingerprintOf(proxy) ?? nodeFingerprint(proxy);
-    if (identity !== null && identityCounts.get(identity) === 1) finalByIdentity.set(identity, proxy.name);
-  }
-  const targetsByName = new Map<string, Set<unknown>>();
-  for (const proxy of proxies) {
-    if (typeof proxy.name !== 'string') continue;
-    const targets = targetsByName.get(proxy.name) ?? new Set();
-    targets.add(finalByIdentity.get(fingerprintOf(proxy) ?? nodeFingerprint(proxy)));
-    targetsByName.set(proxy.name, targets);
-  }
-  const referenced = out.map((proxy) => {
-    const target = proxy['dialer-proxy'];
-    if (typeof target !== 'string') return proxy;
-    const names = targetsByName.get(target);
-    const next = names?.size === 1 ? [...names][0] : undefined;
-    return typeof next === 'string' && next !== target ? { ...proxy, 'dialer-proxy': next } : proxy;
-  });
   return { proxies: referenced, infoFiltered, changed, collisions, collisionNodes, deduped };
 }
 

@@ -86,14 +86,8 @@ import {
 } from '@/lib/services/nodePipelineSaveGate';
 import { orphanedReferenceIssues, safeIssueText } from '@/lib/services/pipelinePreview';
 import { resolveActor } from '@/lib/services/rulesService';
-import {
-  isActiveCurrentRenameTemplateOperator,
-  isCurrentRenameTemplateOperator,
-  RecognitionRuleSchema,
-  type Operator,
-  type StoredOperator,
-} from '@/schemas';
-import { z } from '@/lib/openapi/zod';
+import { isActiveCurrentRenameTemplateOperator, isCurrentRenameTemplateOperator, RecognitionRuleSchema, type Operator, type StoredOperator } from '@/schemas/operator';
+import { z } from 'zod';
 
 export const dynamic = 'force-dynamic';
 

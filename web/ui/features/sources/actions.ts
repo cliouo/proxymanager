@@ -18,7 +18,11 @@ export function patchPool(pool: Pick<Pool, 'id' | 'updated_at'>, patch: Collecti
 }
 
 /** Server-side fetch of the upstream right now (remote, auto mode only). */
-export async function refreshSource(source: Source, quiet = false): Promise<boolean> {
+export async function refreshSource(
+  source: Source,
+  quiet = false,
+  options?: { skipInvalidate?: boolean },
+): Promise<boolean> {
   try {
     const res = await request<{ data: Source; meta?: { proxyCount?: number } }>(`/subscriptions/${source.id}/refresh`, {
       method: 'POST',
@@ -30,8 +34,25 @@ export async function refreshSource(source: Source, quiet = false): Promise<bool
     if (!quiet) notify.error(error, `「${sourceTitle(source)}」刷新失败`);
     return false;
   } finally {
-    refreshShared();
+    if (!options?.skipInvalidate) refreshShared();
   }
+}
+
+/** Refresh multiple sources with bounded concurrency and a single coalesced cache invalidation. */
+export async function refreshSourcesBatch(sources: Source[], concurrency = 3): Promise<boolean[]> {
+  const results = new Array<boolean>(sources.length).fill(false);
+  if (sources.length === 0) return results;
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), sources.length);
+  const workers = Array.from({ length: workerCount }, async () => {
+    while (cursor < sources.length) {
+      const index = cursor++;
+      results[index] = await refreshSource(sources[index], true, { skipInvalidate: true });
+    }
+  });
+  await Promise.allSettled(workers);
+  refreshShared();
+  return results;
 }
 
 export async function setSourceEnabled(source: Source, enabled: boolean): Promise<boolean> {

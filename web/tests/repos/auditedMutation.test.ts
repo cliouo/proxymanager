@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { compileLua51, runLua51 } from '../helpers/lua51';
 
 const storage = vi.hoisted(() => ({
   exec: vi.fn(),
@@ -10,7 +11,14 @@ const storage = vi.hoisted(() => ({
 vi.mock('@/lib/redis/client', () => ({
   getRedis: () => ({ multi: () => storage, eval: storage.eval, get: storage.get }),
 }));
-import { afterConfigCommit, atomicService, auditedMutation } from '@/lib/repos/auditedMutation';
+import {
+  AUDITED_NOOP_LUA,
+  afterConfigCommit,
+  atomicService,
+  auditedMutation,
+  buildAuditedMutationScript,
+  evalConfigMutation,
+} from '@/lib/repos/auditedMutation';
 import { recordEvent } from '@/lib/repos/auditRepo';
 
 beforeEach(() => {
@@ -92,7 +100,8 @@ describe('audited operations without a configuration CAS', () => {
       return raw ? JSON.parse(raw) : null;
     });
     storage.eval.mockImplementation(async (script: string, keys: string[], args: string[]) => {
-      if (script.includes('ZCARD')) return 0; // trimEvents
+      // Inline ZCARD retention trim lives inside AUDITED_NOOP_LUA — no separate trim call.
+      expect(script).toContain('ZCARD');
       const receiptKey = keys[2];
       const existing = receipts.get(receiptKey);
       if (existing) return [4, existing];
@@ -133,18 +142,108 @@ describe('audited operations without a configuration CAS', () => {
     expect(committedEvents).toBe(1);
   });
 
-  it('keeps trimEvents failure isolated on idempotent no-op mutations', async () => {
-    let call = 0;
-    storage.eval.mockImplementation(async () => {
-      call += 1;
-      if (call === 1) return [1, ''];
-      throw new Error('retention unavailable');
-    });
+  it('does not fire a separate trailing trimEvents eval after idempotent no-op commit', async () => {
+    storage.eval.mockResolvedValue([1, '']);
     const result = await auditedMutation(
       async () => ({ data: 'ok', events: [{ op: 'rule.update', actor: 'test' }] }),
       { id: 'idem-trim-12345678', fingerprint: 'fp-trim' },
     );
     expect(result.data).toBe('ok');
-    expect(call).toBe(2);
+    expect(storage.eval).toHaveBeenCalledTimes(1);
+    expect(storage.eval.mock.calls[0][0]).toContain("redis.call('ZCARD', auditIndex)");
+  });
+
+  it('does not fire a separate trailing trimEvents eval after a config-CAS commit', async () => {
+    storage.eval.mockResolvedValue([1, '2']);
+    const result = await auditedMutation(async () => {
+      await evalConfigMutation('return {1, "2"}', ['config:version'], ['1']);
+      return { data: 'committed', events: [{ op: 'rule.update', actor: 'test' }] };
+    });
+    expect(result.data).toBe('committed');
+    expect(storage.eval).toHaveBeenCalledTimes(1);
+    expect(storage.eval.mock.calls[0][0]).toContain("redis.call('ZCARD', auditIndex)");
+  });
+
+  it('compiles and executes inline ZCARD > 1000 audit trimming atomically in Lua 5.1', () => {
+    const configScript = buildAuditedMutationScript('return {1, "8"}', 1, 1);
+    expect(() => compileLua51(AUDITED_NOOP_LUA)).not.toThrow();
+    expect(() => compileLua51(configScript)).not.toThrow();
+
+    const zset = new Map<string, number>();
+    const hash = new Map<string, string>();
+    const kv = new Map<string, string>();
+    for (let i = 0; i < 1000; i += 1) {
+      const id = `old-${String(i).padStart(4, '0')}`;
+      zset.set(id, i);
+      hash.set(id, JSON.stringify({ id, ts: i }));
+    }
+
+    const fakeLuaRedis = {
+      call(cmd: string, ...args: unknown[]): unknown {
+        const key = String(args[0] ?? '');
+        switch (cmd) {
+          case 'TYPE':
+            if (key === 'audit:events') return { ok: 'zset' };
+            if (key === 'audit:by_id') return { ok: 'hash' };
+            return { ok: kv.has(key) ? 'string' : 'none' };
+          case 'GET':
+            return kv.get(key) ?? null;
+          case 'SET':
+            kv.set(key, String(args[1]));
+            return 'OK';
+          case 'ZADD':
+            zset.set(String(args[2]), Number(args[1]));
+            return 1;
+          case 'ZCARD':
+            return zset.size;
+          case 'ZRANGE': {
+            const ordered = [...zset.entries()].sort((a, b) => a[1] - b[1]);
+            return ordered.slice(Number(args[1]), Number(args[2]) + 1).map(([m]) => m);
+          }
+          case 'ZREMRANGEBYRANK': {
+            const ordered = [...zset.entries()].sort((a, b) => a[1] - b[1]);
+            const doomed = ordered.slice(Number(args[1]), Number(args[2]) + 1);
+            for (const [m] of doomed) zset.delete(m);
+            return doomed.length;
+          }
+          case 'HSET':
+            hash.set(String(args[1]), String(args[2]));
+            return 1;
+          case 'HDEL':
+            return hash.delete(String(args[1])) ? 1 : 0;
+          default:
+            throw new Error(`unexpected cmd ${cmd}`);
+        }
+      },
+    };
+
+    const newEvent = JSON.stringify({ id: 'new-1001', ts: 2000, op: 'rule.update', actor: 'test' });
+    const res = runLua51(
+      AUDITED_NOOP_LUA,
+      {
+        KEYS: ['audit:events', 'audit:by_id', 'operation:test'],
+        ARGV: [JSON.stringify([newEvent]), JSON.stringify({ fingerprint: 'fp', result: {} })],
+      },
+      fakeLuaRedis,
+      {
+        globals: {
+          cjson: {
+            decode: (raw: unknown) => JSON.parse(String(raw)),
+            encode: (val: unknown) => JSON.stringify(val),
+          },
+          'cjson.decode': (raw: unknown) => JSON.parse(String(raw)),
+          'cjson.encode': (val: unknown) => JSON.stringify(val),
+        } as never,
+      },
+    );
+
+    expect(res).toEqual([1, '']);
+    expect(zset.size).toBe(1000);
+    expect(hash.size).toBe(1000);
+    expect(zset.has('old-0000')).toBe(false);
+    expect(hash.has('old-0000')).toBe(false);
+    expect(zset.has('new-1001')).toBe(true);
+    expect(hash.has('new-1001')).toBe(true);
+    expect(kv.has('operation:test')).toBe(true);
   });
 });

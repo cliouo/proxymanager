@@ -1,7 +1,8 @@
 import { evalConfigMutation } from './auditedMutation';
 import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
-import { DeviceSchema, type Device } from '@/schemas';
+import { readL1CachedEntity } from '@/lib/redis/l1EntityCache';
+import { DeviceSchema, type Device } from '@/schemas/device';
 
 function normalise(raw: unknown): Device | null {
   const parsed = DeviceSchema.safeParse(raw);
@@ -9,15 +10,29 @@ function normalise(raw: unknown): Device | null {
 }
 
 /** One profile's devices, sorted by `name` for determinism (mirrors listProfiles). */
-export async function listDevices(profileId: string): Promise<Device[]> {
-  const all = await getRedis().hgetall<Record<string, unknown>>(REDIS_KEYS.devices(profileId));
-  if (!all) return [];
-  const out: Device[] = [];
-  for (const raw of Object.values(all)) {
-    const device = normalise(raw);
-    if (device) out.push(device);
-  }
-  return out.sort((a, b) => a.name.localeCompare(b.name));
+export async function listDevices(
+  profileId: string,
+  options?: { knownVersion?: number },
+): Promise<Device[]> {
+  const redis = getRedis();
+  const key = REDIS_KEYS.devices(profileId);
+  return readL1CachedEntity<Device[], Record<string, unknown> | null>({
+    redis,
+    cacheKey: key,
+    knownVersion: options?.knownVersion,
+    pipelineCommand: 'hgetall',
+    enqueuePipeline: (pipe) => pipe.hgetall!(key),
+    directRead: () => redis.hgetall<Record<string, unknown>>(key),
+    parse: (all) => {
+      if (!all) return [];
+      const out: Device[] = [];
+      for (const raw of Object.values(all)) {
+        const device = normalise(raw);
+        if (device) out.push(device);
+      }
+      return out.sort((a, b) => a.name.localeCompare(b.name));
+    },
+  });
 }
 
 export async function getDevice(profileId: string, deviceId: string): Promise<Device | null> {

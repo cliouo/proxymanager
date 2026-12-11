@@ -5,7 +5,7 @@ import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listRules } from '@/lib/repos/rulesRepo';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { summarizeRules } from './ruleSummary';
-import type { Rule } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
 import type { RuleSummary } from '@/lib/services/ruleSummaryTypes';
 
 export interface RuleQuery {

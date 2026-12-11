@@ -21,7 +21,8 @@ import {
   buildFilterRepairWrites,
   type ProxyGroupFilterRepair,
 } from '@/lib/services/proxyGroupFilterRepair';
-import type { ProxyGroup, ProxyGroupTemplate, Rule } from '@/schemas';
+import type { ProxyGroup, ProxyGroupTemplate } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 interface LegacyProfileRepairCandidate extends DirectMigrationCandidate {
   filterRepairBefore: ProxyGroup[];

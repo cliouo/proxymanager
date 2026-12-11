@@ -12,7 +12,7 @@ import {
   recordSubscriptionFetchHealth,
 } from '@/lib/repos/subscriptionFetchHealthRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
-import { effectiveSubscriptionRefreshMode, type SubscriptionFetchHealth } from '@/schemas';
+import { effectiveSubscriptionRefreshMode, type SubscriptionFetchHealth } from '@/schemas/subscription';
 
 export const dynamic = 'force-dynamic';
 

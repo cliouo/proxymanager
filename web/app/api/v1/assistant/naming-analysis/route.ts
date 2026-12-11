@@ -17,7 +17,7 @@
  * a safe, non-destructive error. Preview/render/export never depend on this.
  */
 
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { resolveScopeProfile } from '@/lib/profileScope';
 import { NAMING_SCOPE_ERROR, resolveNamingAnalysisRef } from '@/lib/services/namingTargetScope';
 import { withProblemDetails } from '@/lib/http/handler';

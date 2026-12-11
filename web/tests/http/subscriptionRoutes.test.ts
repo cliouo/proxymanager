@@ -248,7 +248,7 @@ describe('GET /api/v1/subscriptions — admin view projection', () => {
     // MGET order follows the remote id list (single remote source here).
     healthRepo.getSubscriptionFetchHealthMany.mockResolvedValue([health]);
 
-    const res = await listGET();
+    const res = await listGET(new Request('https://pm.test/api/v1/subscriptions'));
     expect(res.status).toBe(200);
     const { data } = (await json(res)) as { data: SubscriptionAdminView[] };
 
@@ -272,7 +272,7 @@ describe('GET /api/v1/subscriptions — admin view projection', () => {
     };
     healthRepo.getSubscriptionFetchHealthMany.mockResolvedValue([staleHealth]);
 
-    const res = await listGET();
+    const res = await listGET(new Request('https://pm.test/api/v1/subscriptions'));
     const { data } = (await json(res)) as { data: SubscriptionAdminView[] };
     const remote = data.find((s) => s.id === REMOTE_ID)!;
     expect(remote.fetch_health).toBeNull();
@@ -366,7 +366,7 @@ describe('GET /api/v1/subscriptions — admin view projection', () => {
     repo.listSubscriptions.mockResolvedValue([localSub({ content }), manual]);
     manualSnapshot.readVerifiedSubscriptionManualSnapshot.mockResolvedValue(content);
 
-    const result = await listGET();
+    const result = await listGET(new Request('https://pm.test/api/v1/subscriptions'));
     expect(result.status).toBe(200);
     const { data } = (await json(result)) as { data: SubscriptionAdminView[] };
     const traffic = {
@@ -1597,7 +1597,7 @@ describe('local sources never consult health storage (invariant 1)', () => {
   it('GET list with only local rows performs zero health reads', async () => {
     repo.listSubscriptions.mockResolvedValue([localSub()]);
 
-    const res = await listGET();
+    const res = await listGET(new Request('https://pm.test/api/v1/subscriptions'));
     expect(res.status).toBe(200);
     const { data } = (await json(res)) as { data: SubscriptionAdminView[] };
     expect(data[0].kind).toBe('local');

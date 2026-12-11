@@ -6,7 +6,7 @@ import {
   patchDevice,
   publicDevice,
 } from '@/lib/services/deviceService';
-import { DeviceUpdateSchema } from '@/schemas';
+import { DeviceUpdateSchema } from '@/schemas/device';
 
 export const dynamic = 'force-dynamic';
 

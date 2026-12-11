@@ -22,28 +22,8 @@ import {
 import { getProfile, listProfiles } from '@/lib/repos/profilesRepo';
 import type { AuditEventInput } from '@/lib/scenarios/_shared/types';
 import { preflightProfileConfig } from '@/lib/services/configPreflight';
-import {
-  DeviceCreateSchema,
-  TailscaleDeviceFeatureSchema,
-  TailscaleDeviceFeatureUpdateSchema,
-  TailscaleInstanceCreateSchema,
-  TailscaleInstanceUpdateSchema,
-  DeviceUpdateSchema,
-  MAX_DEVICES_PER_PROFILE,
-  MAX_TAILSCALE_INSTANCES_PER_DEVICE,
-  publicDeviceFeatures,
-  tailscaleServiceRouteKey,
-  type Device,
-  type DeviceCreate,
-  type Profile,
-  type PublicDeviceFeatures,
-  type PublicTailscaleDeviceFeature,
-  type TailscaleDeviceFeature,
-  type TailscaleDeviceFeatureUpdate,
-  type TailscaleInstanceCreate,
-  type TailscaleInstanceUpdate,
-  type DeviceUpdate,
-} from '@/schemas';
+import { DeviceCreateSchema, TailscaleDeviceFeatureSchema, TailscaleDeviceFeatureUpdateSchema, TailscaleInstanceCreateSchema, TailscaleInstanceUpdateSchema, DeviceUpdateSchema, MAX_DEVICES_PER_PROFILE, MAX_TAILSCALE_INSTANCES_PER_DEVICE, publicDeviceFeatures, tailscaleServiceRouteKey, type Device, type DeviceCreate, type PublicDeviceFeatures, type PublicTailscaleDeviceFeature, type TailscaleDeviceFeature, type TailscaleDeviceFeatureUpdate, type TailscaleInstanceCreate, type TailscaleInstanceUpdate, type DeviceUpdate } from '@/schemas/device';
+import type { Profile } from '@/schemas/profile';
 
 function nowSeconds(): number {
   return Math.floor(Date.now() / 1000);

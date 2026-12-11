@@ -12,14 +12,8 @@ import {
   buildFilterRepairWrites,
   type ProxyGroupFilterRepair,
 } from '@/lib/services/proxyGroupFilterRepair';
-import {
-  ProxyGroupCreateSchema,
-  ProxyGroupUpdateSchema,
-  type ProxyGroup,
-  type ProxyGroupCreate,
-  type ProxyGroupUpdate,
-  type Rule,
-} from '@/schemas';
+import { ProxyGroupCreateSchema, ProxyGroupUpdateSchema, type ProxyGroup, type ProxyGroupCreate, type ProxyGroupUpdate } from '@/schemas/proxyGroup';
+import type { Rule } from '@/schemas/rule';
 
 const RANK_STEP = 10;
 

@@ -4,7 +4,7 @@ import { resolveScopeProfile } from '@/lib/profileScope';
 import { getRule } from '@/lib/repos/rulesRepo';
 import { dispatch } from '@/lib/scenarios/_shared/dispatch';
 import { resolveActor } from '@/lib/services/rulesService';
-import { type Rule } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
 
 export const dynamic = 'force-dynamic';
 

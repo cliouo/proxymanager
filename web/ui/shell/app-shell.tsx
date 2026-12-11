@@ -12,14 +12,12 @@ import {
   DialogTitle,
   DialogTrigger,
 } from '@ui-sdk/react/dialog';
-import { AnimatePresence, motion } from 'motion/react';
 import { Menu as MenuIcon, Search, Sparkles } from 'lucide-react';
 import { AgentHost } from '@/ui/agent';
 import { navigateWithGuard } from '@/ui/features/groups/guard';
 import { FeedbackHost } from '@/ui/primitives';
 import { LogoMark } from '@/ui/viz/logo';
 import { ActivityBar } from './activity-bar';
-import { CommandPalette } from './command-palette';
 import { useHotkey } from './hotkeys';
 import { Sidebar, SidebarContent } from './sidebar';
 import { ActiveLineColors, profilePath, useActiveProfile } from './scope';
@@ -27,6 +25,11 @@ import { hydrateUiFromStorage, openAssistant, openPalette, setUi, useUi } from '
 
 const AssistantPanel = dynamic(
   () => import('@/ui/assistant/panel').then((mod) => mod.AssistantPanel),
+  { ssr: false },
+);
+
+const CommandPalette = dynamic(
+  () => import('./command-palette').then((mod) => mod.CommandPalette),
   { ssr: false },
 );
 
@@ -98,6 +101,7 @@ function GlobalHotkeys() {
 
 export function AppShell({ children }: { children: ReactNode }) {
   const assistantOpen = useUi((s) => s.assistantOpen);
+  const paletteOpen = useUi((s) => s.paletteOpen);
   const shareOpen = useUi((s) => s.shareOpen);
   const [wide, setWide] = useState(false);
 
@@ -133,26 +137,19 @@ export function AppShell({ children }: { children: ReactNode }) {
               </div>
               <div id="main-overlay-root" className="pointer-events-none absolute inset-0 z-50" />
             </main>
-            <AnimatePresence initial={false}>
-              {docked && (
-                <motion.aside
-                  key="assistant-dock"
-                  data-agent-hidden
-                  data-assistant-surface
-                  data-assistant-panel
-                  data-takeover-exempt
-                  initial={{ width: 0, opacity: 0 }}
-                  animate={{ width: 420, opacity: 1 }}
-                  exit={{ width: 0, opacity: 0 }}
-                  transition={{ type: 'spring', bounce: 0, duration: 0.42 }}
-                  className="relative z-[60] hidden h-[calc(100dvh-16px)] shrink-0 overflow-hidden xl:block"
-                >
-                  <div className="h-full w-[420px] overflow-hidden rounded-2xl border border-line bg-surface shadow-sm">
-                    <AssistantPanel onClose={() => setUi({ assistantOpen: false })} />
-                  </div>
-                </motion.aside>
-              )}
-            </AnimatePresence>
+            {docked && (
+              <aside
+                data-agent-hidden
+                data-assistant-surface
+                data-assistant-panel
+                data-takeover-exempt
+                className="relative z-[60] hidden h-[calc(100dvh-16px)] w-[420px] shrink-0 overflow-hidden animate-[slide-in-right_0.28s_var(--ease-out-expo)_both] xl:block"
+              >
+                <div className="h-full w-[420px] overflow-hidden rounded-2xl border border-line bg-surface shadow-sm">
+                  <AssistantPanel onClose={() => setUi({ assistantOpen: false })} />
+                </div>
+              </aside>
+            )}
           </div>
         </div>
         {!wide && (
@@ -178,7 +175,7 @@ export function AppShell({ children }: { children: ReactNode }) {
             </UiDialog>
           </div>
         )}
-        <CommandPalette />
+        {paletteOpen && <CommandPalette />}
         {shareOpen && <ShareDialog />}
         <FeedbackHost />
         <AgentHost />

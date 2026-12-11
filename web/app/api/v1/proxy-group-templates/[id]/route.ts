@@ -5,7 +5,7 @@ import {
   getProxyGroupTemplate,
   patchProxyGroupTemplate,
 } from '@/lib/services/proxyGroupTemplateService';
-import { ProxyGroupTemplateUpdateSchema } from '@/schemas';
+import { ProxyGroupTemplateUpdateSchema } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
 

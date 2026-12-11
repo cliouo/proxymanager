@@ -26,12 +26,22 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     throw ProblemDetailsError.notFound(`Rule set "${name}" is remote and not hosted here.`);
   }
 
+  const ifNoneMatch = request.headers.get('if-none-match');
+  if (meta.content_etag && ifNoneMatch && etagMatches(ifNoneMatch, meta.content_etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: {
+        'Cache-Control': 'private, no-cache',
+        ETag: meta.content_etag,
+      },
+    });
+  }
+
   const set = await getRuleSet(meta.id);
   if (!set) throw ProblemDetailsError.notFound(`Rule set "${name}" not found.`);
 
   const content = set.content ?? '';
   const etag = contentEtag(content);
-  const ifNoneMatch = request.headers.get('if-none-match');
   if (ifNoneMatch && etagMatches(ifNoneMatch, etag)) {
     return new Response(null, {
       status: 304,

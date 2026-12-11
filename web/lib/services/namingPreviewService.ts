@@ -39,7 +39,7 @@ import { resolveSubscriptionProxiesRaw } from '@/lib/services/subscriptionFetche
 import { getSubscription, listSubscriptions } from '@/lib/services/subscriptionService';
 import { getCollection } from '@/lib/services/collectionService';
 import { enabledCollectionMemberSubs } from '@/lib/engine/resolve';
-import type { Operator, StoredOperator } from '@/schemas';
+import type { Operator, StoredOperator } from '@/schemas/operator';
 
 export interface NamingPreviewResult {
   infoFiltered: number;

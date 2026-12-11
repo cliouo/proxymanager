@@ -1,6 +1,6 @@
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { compileGoRegex } from '@/lib/proxies/filterMatch';
-import { ProxyGroupUpdateSchema, type ProxyGroup } from '@/schemas';
+import { ProxyGroupUpdateSchema, type ProxyGroup } from '@/schemas/proxyGroup';
 
 export interface ProxyGroupFilterRepair {
   id: string;

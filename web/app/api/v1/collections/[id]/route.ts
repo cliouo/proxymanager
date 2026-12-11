@@ -4,7 +4,7 @@ import { enabledCollectionMemberSubs } from '@/lib/engine/resolve';
 import { listSubscriptions } from '@/lib/services/subscriptionService';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { deleteCollection, getCollection, patchCollection } from '@/lib/services/collectionService';
-import { CollectionUpdateSchema } from '@/schemas';
+import { CollectionUpdateSchema } from '@/schemas/collection';
 import { restoreUnchangedNamingRows } from '@/lib/services/namingRoundTrip';
 
 export const dynamic = 'force-dynamic';

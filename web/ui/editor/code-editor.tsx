@@ -130,6 +130,8 @@ export interface CodeEditorProps {
   onReady?: (view: EditorView) => void;
   label?: string;
   'aria-label'?: string;
+  /** Internal: omit the outer CodeDocumentRoot when LazyCodeEditor already provides it. */
+  bare?: boolean;
 }
 
 export function CodeEditor({
@@ -148,6 +150,7 @@ export function CodeEditor({
   onReady,
   label,
   'aria-label': ariaLabel,
+  bare = false,
 }: CodeEditorProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
@@ -241,6 +244,10 @@ export function CodeEditor({
       effects: wrapCompartment.current.reconfigure(wrap ? EditorView.lineWrapping : []),
     });
   }, [wrap]);
+
+  if (bare) {
+    return <div ref={hostRef} className="h-full min-h-0" />;
+  }
 
   return (
     <CodeDocumentRoot

@@ -4,7 +4,7 @@ import {
   deleteDeviceTailscaleInstance,
   putDeviceTailscaleInstance,
 } from '@/lib/services/deviceService';
-import { TailscaleInstanceUpdateSchema } from '@/schemas';
+import { TailscaleInstanceUpdateSchema } from '@/schemas/device';
 
 export const dynamic = 'force-dynamic';
 

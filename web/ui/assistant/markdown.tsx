@@ -1,6 +1,6 @@
 'use client';
 
-import { isValidElement, memo, type ReactNode } from 'react';
+import { isValidElement, memo, useMemo, type ReactNode } from 'react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { CopyButton } from '@/ui/primitives';
@@ -137,12 +137,97 @@ const REMARK = [remarkGfm];
 const STREAMING = [rehypeCaret];
 const STATIC: [] = [];
 
+const REF_DEF_RE = /^\s*\[[^\]]+\]:\s/m;
+
+/**
+ * Split markdown into stable top-level blocks on blank lines outside fenced code blocks,
+ * so streaming only re-parses the trailing active block (O(1) per token frame).
+ */
+export function splitMarkdownBlocks(text: string): string[] {
+  if (!text) return [''];
+  if (REF_DEF_RE.test(text)) return [text];
+
+  const lines = text.split('\n');
+  const blocks: string[] = [];
+  let current: string[] = [];
+  let fenceChar: '`' | '~' | null = null;
+  let fenceLen = 0;
+  let sawBlank = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmedEnd = line.replace(/\r$/, '');
+
+    if (fenceChar) {
+      current.push(line);
+      const closeMatch = /^[ ]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(trimmedEnd);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(trimmedEnd);
+    if (openMatch) {
+      if (sawBlank && current.length > 0) {
+        blocks.push(current.join('\n'));
+        current = [];
+      }
+      sawBlank = false;
+      fenceChar = openMatch[1][0] as '`' | '~';
+      fenceLen = openMatch[1].length;
+      current.push(line);
+      continue;
+    }
+
+    if (/^[ \t]*$/.test(trimmedEnd)) {
+      if (current.length > 0) sawBlank = true;
+      continue;
+    }
+
+    if (sawBlank) {
+      // Keep indented list continuations attached to the preceding block.
+      if (/^(?: {2,}|\t)/.test(trimmedEnd)) {
+        current.push('');
+        current.push(line);
+      } else {
+        if (current.length > 0) blocks.push(current.join('\n'));
+        current = [line];
+      }
+      sawBlank = false;
+      continue;
+    }
+
+    current.push(line);
+  }
+
+  if (current.length > 0) blocks.push(current.join('\n'));
+  return blocks.length > 0 ? blocks : [''];
+}
+
+const MarkdownBlock = memo(function MarkdownBlock({
+  content,
+  streaming,
+}: {
+  content: string;
+  streaming: boolean;
+}) {
+  return (
+    <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={streaming ? STREAMING : STATIC} components={components}>
+      {content}
+    </ReactMarkdown>
+  );
+});
+
 export const Markdown = memo(function Markdown({ text, streaming }: { text: string; streaming?: boolean }) {
+  const blocks = useMemo(() => splitMarkdownBlocks(text), [text]);
+  const lastIndex = blocks.length - 1;
   return (
     <div className="min-w-0 break-words text-sm leading-[1.7] text-ink [overflow-wrap:anywhere]">
-      <ReactMarkdown remarkPlugins={REMARK} rehypePlugins={streaming ? STREAMING : STATIC} components={components}>
-        {text}
-      </ReactMarkdown>
+      {blocks.map((block, index) => (
+        <MarkdownBlock key={index} content={block} streaming={Boolean(streaming) && index === lastIndex} />
+      ))}
     </div>
   );
 });

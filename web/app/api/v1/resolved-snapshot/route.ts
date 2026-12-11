@@ -1,3 +1,4 @@
+import { weakEtagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { getResolvedSnapshot } from '@/lib/repos/resolvedRepo';
 import { resolveScopeProfile } from '@/lib/profileScope';
@@ -14,5 +15,17 @@ export const dynamic = 'force-dynamic';
 export const GET = withProblemDetails(async (request: Request) => {
   const profile = await resolveScopeProfile(request);
   const snapshot = await getResolvedSnapshot(profile.id);
-  return Response.json({ data: snapshot });
+  const etag = snapshot
+    ? `W/"snapshot-${profile.id}-${snapshot.buildId}"`
+    : `W/"snapshot-${profile.id}-null"`;
+  if (weakEtagMatches(request.headers.get('if-none-match'), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
+    });
+  }
+  return Response.json(
+    { data: snapshot },
+    { headers: { ETag: etag, 'Cache-Control': 'private, no-cache' } },
+  );
 });

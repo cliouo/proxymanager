@@ -244,26 +244,110 @@ export function evaluateWithOptions(
   return evaluateRule(rule, probe, ruleSetVerdict);
 }
 
-/** Evaluate a hosted rule-set body against a probe (domain / classical / ipcidr). */
-export function evaluateRuleSetContent(content: string, behavior: string | undefined, probe: Probe): MatchVerdict {
+export type ParsedRuleSet =
+  | {
+      behavior: 'domain';
+      exact: Set<string>;
+      suffix: Set<string>;
+      wildcard: Set<string>;
+    }
+  | {
+      behavior: 'ipcidr';
+      cidrs: Array<{ startMasked: number; mask: number }>;
+    }
+  | {
+      behavior: 'classical';
+      entries: Array<{ type: RuleType; value: string; options: string[] }>;
+    };
+
+/** Pre-parse a hosted rule-set body once so repeated probes run in O(1)/O(labels) without re-splitting text. */
+export function parseRuleSetContent(content: string, behavior: string | undefined): ParsedRuleSet {
   const lines = content
     .split(/\r?\n/)
     .map((l) => l.trim().replace(/^-\s*/, '').replace(/^['"]|['"]$/g, ''))
     .filter((l) => l && !l.startsWith('#') && l !== 'payload:');
-  let unknown = false;
-  for (const line of lines) {
-    if (behavior === 'domain') {
-      if (probe.host && domainEntryMatches(line, probe.host)) return 'match';
-    } else if (behavior === 'ipcidr') {
-      if (probe.ip && line.includes('.') && ipv4InCidr(probe.ip, line)) return 'match';
-      if (!probe.ip) unknown = true;
-    } else {
-      const [type, value, ...rest] = line.split(',').map((p) => p.trim());
-      if (!type || value === undefined) continue;
-      const verdict = evaluateWithOptions({ type: type.toUpperCase() as RuleType, value, options: rest }, probe);
-      if (verdict === 'match') return 'match';
-      if (verdict === 'unknown') unknown = true;
+
+  if (behavior === 'domain') {
+    const exact = new Set<string>();
+    const suffix = new Set<string>();
+    const wildcard = new Set<string>();
+    for (const raw of lines) {
+      const e = raw.trim().toLowerCase();
+      if (!e || e.startsWith('#')) continue;
+      if (e.startsWith('+.') || e.startsWith('.')) {
+        suffix.add(e.replace(/^\+?\./, ''));
+      } else if (e.startsWith('*.')) {
+        wildcard.add(e.slice(2));
+      } else {
+        exact.add(e);
+      }
     }
+    return { behavior: 'domain', exact, suffix, wildcard };
+  }
+
+  if (behavior === 'ipcidr') {
+    const cidrs: Array<{ startMasked: number; mask: number }> = [];
+    for (const line of lines) {
+      if (!line.includes('.')) continue;
+      const [base, bitsRaw] = line.split('/');
+      const start = ipv4ToInt(base);
+      if (start === null) continue;
+      const bits = Number(bitsRaw ?? 32);
+      const mask = bits === 0 ? 0 : bits >= 32 ? 0xffffffff : (~((1 << (32 - bits)) - 1)) >>> 0;
+      cidrs.push({ startMasked: (start & mask) >>> 0, mask });
+    }
+    return { behavior: 'ipcidr', cidrs };
+  }
+
+  const entries: Array<{ type: RuleType; value: string; options: string[] }> = [];
+  for (const line of lines) {
+    const [type, value, ...rest] = line.split(',').map((p) => p.trim());
+    if (!type || value === undefined) continue;
+    entries.push({ type: type.toUpperCase() as RuleType, value, options: rest });
+  }
+  return { behavior: 'classical', entries };
+}
+
+/** Evaluate a pre-parsed rule-set against a probe. */
+export function evaluateParsedRuleSet(parsed: ParsedRuleSet, probe: Probe): MatchVerdict {
+  if (parsed.behavior === 'domain') {
+    if (!probe.host) return 'no';
+    const host = probe.host;
+    if (parsed.exact.has(host) || parsed.suffix.has(host)) return 'match';
+    const firstDot = host.indexOf('.');
+    if (firstDot >= 0) {
+      const parent = host.slice(firstDot + 1);
+      if (parsed.wildcard.has(parent) || parsed.suffix.has(parent)) return 'match';
+      let dot = parent.indexOf('.');
+      while (dot >= 0) {
+        const sub = parent.slice(dot + 1);
+        if (parsed.suffix.has(sub)) return 'match';
+        dot = parent.indexOf('.', dot + 1);
+      }
+    }
+    return 'no';
+  }
+
+  if (parsed.behavior === 'ipcidr') {
+    if (!probe.ip) return parsed.cidrs.length > 0 ? 'unknown' : 'no';
+    const target = ipv4ToInt(probe.ip);
+    if (target === null) return 'no';
+    for (const cidr of parsed.cidrs) {
+      if (((target & cidr.mask) >>> 0) === cidr.startMasked) return 'match';
+    }
+    return 'no';
+  }
+
+  let unknown = false;
+  for (const entry of parsed.entries) {
+    const verdict = evaluateWithOptions(entry, probe);
+    if (verdict === 'match') return 'match';
+    if (verdict === 'unknown') unknown = true;
   }
   return unknown ? 'unknown' : 'no';
+}
+
+/** Evaluate a hosted rule-set body against a probe (domain / classical / ipcidr). */
+export function evaluateRuleSetContent(content: string, behavior: string | undefined, probe: Probe): MatchVerdict {
+  return evaluateParsedRuleSet(parseRuleSetContent(content, behavior), probe);
 }

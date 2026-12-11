@@ -147,7 +147,7 @@ describe('preflightProfileConfig', () => {
     expect(mocks.resolveConfig).toHaveBeenCalledWith(
       'proxies: []\nrules: []\n',
       [RULE],
-      [REMOTE_SUB],
+      [],
       [],
       [],
       expect.objectContaining({
@@ -156,6 +156,7 @@ describe('preflightProfileConfig', () => {
         boundSource: PROFILE.source,
       }),
     );
+    expect(mocks.listSubscriptions).not.toHaveBeenCalled();
     expect(mocks.resolveSubscriptionProxies).toHaveBeenCalledWith(REMOTE_SUB, {
       writeCache: false,
       recordHealth: false,
@@ -238,7 +239,7 @@ describe('preflightProfileConfig', () => {
     expect(mocks.resolveConfig).toHaveBeenCalledWith(
       firstBase,
       [],
-      [REMOTE_SUB],
+      [],
       [],
       [],
       expect.objectContaining({ persistSnapshot: false }),
@@ -272,7 +273,7 @@ describe('preflightProfileConfig', () => {
     expect(mocks.resolveConfig).toHaveBeenCalledWith(
       firstBase,
       [RULE],
-      [REMOTE_SUB],
+      [],
       [],
       [],
       expect.objectContaining({
@@ -671,6 +672,73 @@ describe('preflightProfileConfig', () => {
     expect(checked.configVersion).toBe(5);
     expect(mocks.getBase).toHaveBeenCalledTimes(2);
     expect(mocks.resolveConfig).toHaveBeenCalledTimes(1);
+  });
+
+  it('filters subscription loading to the bound direct subscription and never loads unbound local bodies', async () => {
+    mocks.getProfile.mockResolvedValue({
+      ...PROFILE,
+      source: { type: 'subscription', id: REMOTE_SUB.id },
+    });
+    mocks.listSubscriptions.mockResolvedValue([REMOTE_SUB]);
+
+    await preflightProfileConfig(PROFILE_ID, () => ({ rules: [RULE] }));
+
+    expect(mocks.listSubscriptions).toHaveBeenCalledTimes(1);
+    expect(mocks.listSubscriptions).toHaveBeenCalledWith({
+      ids: new Set([REMOTE_SUB.id]),
+      tags: new Set(),
+    });
+    expect(mocks.resolveConfig).toHaveBeenCalledWith(
+      'proxies: []\nrules: []\n',
+      [RULE],
+      [REMOTE_SUB],
+      [],
+      [],
+      expect.anything(),
+    );
+  });
+
+  it('filters subscription loading to collection members/tags and hydrates newly added candidate sources', async () => {
+    const colId = '44444444-4444-4444-8444-444444444444';
+    const extraSub = { ...REMOTE_SUB, id: '55555555-5555-4555-8555-555555555555', name: 'extra' };
+    mocks.getProfile.mockResolvedValue({
+      ...PROFILE,
+      source: { type: 'collection', id: colId },
+    });
+    mocks.listCollections.mockResolvedValue([
+      {
+        id: colId,
+        name: 'Pool',
+        slug: 'pool',
+        enabled: true,
+        type: 'select',
+        subscription_ids: [REMOTE_SUB.id],
+        subscription_tags: ['hk'],
+        operators: [],
+      },
+    ]);
+    mocks.listSubscriptions
+      .mockResolvedValueOnce([REMOTE_SUB])
+      .mockResolvedValueOnce([extraSub]);
+
+    const checked = await preflightProfileConfig(PROFILE_ID, (state) => ({
+      collections: state.collections.map((c) =>
+        c.id === colId ? { ...c, subscription_ids: [REMOTE_SUB.id, extraSub.id] } : c,
+      ),
+    }));
+
+    expect(mocks.listSubscriptions).toHaveBeenNthCalledWith(1, {
+      ids: new Set([REMOTE_SUB.id]),
+      tags: new Set(['hk']),
+    });
+    expect(mocks.listSubscriptions).toHaveBeenNthCalledWith(2, {
+      ids: new Set([extraSub.id]),
+      tags: new Set(),
+    });
+    expect(checked.candidate.subscriptions.map((s) => s.id)).toEqual([
+      extraSub.id,
+      REMOTE_SUB.id,
+    ]);
   });
 });
 

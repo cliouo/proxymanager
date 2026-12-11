@@ -1,4 +1,4 @@
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { resolveScopeProfile } from '@/lib/profileScope';
@@ -17,7 +17,8 @@ import {
 } from '@/lib/services/rulesService';
 import { preflightAndCommitProfileChanges } from '@/lib/services/profileConfigMutationService';
 import { assertMergedRuleRenderable } from '@/schemas/rule';
-import { BatchRequestSchema, type BatchOpResult, type Rule } from '@/schemas';
+import { BatchRequestSchema, type BatchOpResult } from '@/schemas/batch';
+import type { Rule } from '@/schemas/rule';
 
 export const dynamic = 'force-dynamic';
 

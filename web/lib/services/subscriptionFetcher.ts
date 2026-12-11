@@ -1,4 +1,5 @@
 import { parse, stringify } from 'yaml';
+import type { DeferFn } from '@/lib/http/defer';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { readCapped } from '@/lib/net/readCapped';
 import { applyOperators, type ClashProxy } from '@/lib/proxies/operators';
@@ -25,6 +26,7 @@ import {
 } from '@/lib/proxies/uriToClash';
 import {
   buildCacheKey,
+  createFetchCacheEntryV2,
   FETCH_CACHE_STALE_RETENTION_MS,
   getFetchCache,
   MAX_REMOTE_SUBSCRIPTION_BODY_BYTES,
@@ -44,17 +46,8 @@ import {
   SubscriptionContentValidationError,
   SubscriptionResolutionValidationError,
 } from '@/lib/services/subscriptionResolutionErrors';
-import {
-  MAX_SUBSCRIPTION_CONTENT,
-  SubscriptionTrafficSchema,
-  effectiveFetchFailurePolicy,
-  effectiveSubscriptionCustomHeaders,
-  effectiveSubscriptionRefreshMode,
-  subscriptionUserAgent,
-  type Subscription,
-  type SubscriptionFetchHealth,
-  type SubscriptionTraffic,
-} from '@/schemas';
+import { MAX_SUBSCRIPTION_CONTENT } from '@/schemas/base';
+import { SubscriptionTrafficSchema, effectiveFetchFailurePolicy, effectiveSubscriptionCustomHeaders, effectiveSubscriptionRefreshMode, subscriptionUserAgent, type Subscription, type SubscriptionFetchHealth, type SubscriptionTraffic } from '@/schemas/subscription';
 import {
   computeSubscriptionDefinitionFingerprint,
   recordSubscriptionFetchHealth,
@@ -146,6 +139,13 @@ export interface SubscriptionResolveOptions {
    * profile so validation never rereads the network or uncommitted storage.
    */
   contentOverrides?: ReadonlyMap<string, string>;
+  /**
+   * Optional route-injected defer callback (e.g. Next.js `after()` wrapper).
+   * When provided by public `/api/sub/*` routes, advisory fetch-health writes
+   * are scheduled asynchronously instead of blocking the response; fetch-cache
+   * writes and interactive refresh callers remain synchronous.
+   */
+  defer?: DeferFn;
 }
 
 /**
@@ -224,11 +224,38 @@ function rawFromProxies(list: unknown[], meta: RawMeta, deferUniqueNames = false
   const objects = validateProviderProxyList(list, deferUniqueNames);
   return {
     // lineWidth: 0 keeps long vmess/ssr lines unwrapped — same bytes the old
-    // normaliseToClashProviderYaml produced, so the cache entry format 不变。
+    // normaliseToClashProviderYaml produced.
     getYaml: () => (yaml ??= stringify({ proxies: objects }, { lineWidth: 0 })),
     getProxies: () => objects,
     ...meta,
+    // Validated payload is authoritative for every downstream count (including
+    // v2 structured cache entries whose stored proxy_count may be stale).
+    proxyCount: objects.length,
   };
+}
+
+/** Build a {@link RawResolved} from a v2 structured or legacy v1 YAML cache entry. */
+function rawFromCacheEntry(cached: FetchCacheEntry, deferUniqueNames = false): RawResolved {
+  const meta: RawMeta = {
+    traffic: cached.traffic,
+    proxyCount: cached.proxy_count,
+  };
+  if (cached.v === 2 && Array.isArray(cached.proxies)) {
+    return rawFromProxies(cached.proxies, meta, deferUniqueNames);
+  }
+  return rawFromYaml(cached.content, meta, deferUniqueNames);
+}
+
+async function persistFetchHealth(
+  sub: Subscription,
+  health: SubscriptionFetchHealth,
+  defer?: DeferFn,
+): Promise<void> {
+  if (defer) {
+    defer(() => recordSubscriptionFetchHealth(sub, health));
+    return;
+  }
+  await recordSubscriptionFetchHealth(sub, health);
 }
 
 /** Build a {@link RawResolved} whose source of truth is a provider-YAML string (cache entries). */
@@ -672,29 +699,29 @@ async function resolveUnmarkedSubscriptionRaw(
   });
 
   // Read once up front — we may use it as fresh, or as the stale fallback.
-  // Validate the payload before either decision: cache age/envelope validity
-  // alone does not make the embedded provider YAML trustworthy.
+  // Only parse/validate eagerly when within ttl_ms; an expired cache entry is
+  // parsed lazily ONLY if the upstream fetch actually fails and needs LKG
+  // fallback (or failure-disposition classification).
   const cached = options.noCache ? null : await readRetainedCache(cacheKey, options.rawSnapshot);
+  let cachedRawParsed = false;
   let cachedRaw: RawResolved | null = null;
-  if (cached) {
+  const parseCachedRaw = (): RawResolved | null => {
+    if (cachedRawParsed) return cachedRaw;
+    cachedRawParsed = true;
+    if (!cached) return null;
     try {
-      cachedRaw = rawFromYaml(
-        cached.content,
-        {
-          traffic: cached.traffic,
-          proxyCount: cached.proxy_count,
-        },
-        deferUniqueNames,
-      );
+      cachedRaw = rawFromCacheEntry(cached, deferUniqueNames);
     } catch (error) {
       if (!(error instanceof ProblemDetailsError)) throw error;
       // A corrupt payload is a cache miss. Continue to the network path and
       // never let these bytes qualify for stale-on-error fallback.
       cachedRaw = null;
     }
-  }
-  if (cachedRaw && cached && Date.now() - cached.fetched_at < sub.ttl_ms) {
     return cachedRaw;
+  };
+  if (cached && Date.now() - cached.fetched_at < sub.ttl_ms) {
+    const freshCached = parseCachedRaw();
+    if (freshCached) return freshCached;
   }
 
   // P-FFP v1 fetch partition (remote path):
@@ -758,14 +785,12 @@ async function resolveUnmarkedSubscriptionRaw(
       }
     }
 
-    const entry: FetchCacheEntry = {
-      // The cache stores the provider-YAML string (entry format unchanged);
-      // getYaml() memoises, so a later string-shaped caller pays nothing.
-      content: fresh.getYaml(),
+    const entry = createFetchCacheEntryV2(fresh.getProxies(), {
       traffic: fresh.traffic,
       proxy_count: fresh.proxyCount,
       fetched_at: Date.now(),
-    };
+      getYaml: () => fresh.getYaml(),
+    });
     // Keep the entry around long enough to back stale-on-error reads.
     // Coalesced singleflight followers skip the duplicate Redis write since the
     // leader writes the exact same payload.
@@ -786,7 +811,7 @@ async function resolveUnmarkedSubscriptionRaw(
         proxy_count: fresh.proxyCount,
         ...(fresh.traffic ? { traffic: fresh.traffic } : {}),
       };
-      await recordSubscriptionFetchHealth(sub, health);
+      await persistFetchHealth(sub, health, options.defer);
     }
     return fresh;
   } catch (err) {
@@ -804,9 +829,11 @@ async function resolveUnmarkedSubscriptionRaw(
         : new RemoteFetchAttemptError(typed.category, { sourceName: sub.name });
 
     // Cache state of THIS attempt: missing key / invalid bytes / validated LKG.
+    // Parse/validate an expired cache entry lazily now that upstream failed.
+    const fallbackRaw = parseCachedRaw();
     const cacheState: 'unavailable' | 'invalid' | 'valid' = !cached
       ? 'unavailable'
-      : cachedRaw
+      : fallbackRaw
         ? 'valid'
         : 'invalid';
     const noCache = options.noCache === true;
@@ -840,24 +867,24 @@ async function resolveUnmarkedSubscriptionRaw(
           state: 'stale-served',
           fresh_at: cached!.fetched_at,
           cache_disposition: 'served',
-          proxy_count: cachedRaw!.proxyCount,
+          proxy_count: fallbackRaw!.proxyCount,
           ...(cached!.traffic ? { traffic: cached!.traffic } : {}),
         };
-        await recordSubscriptionFetchHealth(sub, health);
+        await persistFetchHealth(sub, health, options.defer);
       } else {
         const health: SubscriptionFetchHealth = {
           ...base,
           state: 'failed-no-cache',
           cache_disposition: failedDisposition,
         };
-        await recordSubscriptionFetchHealth(sub, health);
+        await persistFetchHealth(sub, health, options.defer);
       }
     }
     if (staleServe) {
       // Only the still-retained, strictly validated LKG may be served; the
       // reason is the fixed category sentence, never the raw diagnostic.
       return {
-        ...cachedRaw!,
+        ...fallbackRaw!,
         stale: true,
         staleReason: describeSubscriptionFetchFailureCategory(attemptError.category),
       };

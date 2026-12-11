@@ -5,7 +5,7 @@
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getProfile, getProfileByName } from '@/lib/repos/profilesRepo';
 import { z } from 'zod';
-import { DEFAULT_PROFILE_NAME, type Profile } from '@/schemas';
+import { DEFAULT_PROFILE_NAME, type Profile } from '@/schemas/profile';
 
 /** Cookie the UI sets to remember the active editing profile. */
 export const ACTIVE_PROFILE_COOKIE = 'pm.active_profile';

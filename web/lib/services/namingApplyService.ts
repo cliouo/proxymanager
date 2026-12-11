@@ -67,14 +67,10 @@ import { getProfile, listProfiles } from '@/lib/repos/profilesRepo';
 import { getSubscription, nowSeconds } from '@/lib/services/subscriptionService';
 import { getCollection } from '@/lib/services/collectionService';
 import { invalidateResolvedSnapshot } from '@/lib/repos/resolvedRepo';
-import {
-  hasOwnCompatibilityIssue,
-  StoredOperatorListSchema,
-  type Collection,
-  type Operator,
-  type Profile,
-  type Subscription,
-} from '@/schemas';
+import { hasOwnCompatibilityIssue, StoredOperatorListSchema, type Operator } from '@/schemas/operator';
+import type { Collection } from '@/schemas/collection';
+import type { Profile } from '@/schemas/profile';
+import type { Subscription } from '@/schemas/subscription';
 
 export interface NamingApplyPlan {
   groupingPurposes?: GroupingPurpose[];

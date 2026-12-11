@@ -6,7 +6,7 @@ import {
   getProxyGroup,
   patchProxyGroup,
 } from '@/lib/services/proxyGroupService';
-import { ProxyGroupUpdateSchema } from '@/schemas';
+import { ProxyGroupUpdateSchema } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
 

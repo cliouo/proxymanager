@@ -4,7 +4,7 @@ import { getBase } from '@/lib/repos/baseRepo';
 import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { listRules } from '@/lib/repos/rulesRepo';
 import { listRuleSets } from '@/lib/repos/ruleSetsRepo';
-import type { Rule } from '@/schemas';
+import type { Rule } from '@/schemas/rule';
 
 /**
  * 解析存库的 base，返回**已合并策略全集**的 ParsedBase：`policies` =

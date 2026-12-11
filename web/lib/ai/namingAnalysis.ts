@@ -23,7 +23,7 @@ import { deepseekChat } from '@/lib/ai/deepseek';
 import { recognizeName, LINE_TAGS, nodeFingerprint, type NodeFacts } from '@/lib/proxies/naming';
 import { fingerprintOf } from '@/lib/proxies/provenance';
 import { REGIONS } from '@/lib/proxies/regions';
-import { z } from '@/lib/openapi/zod';
+import { z } from 'zod';
 import { NodeRecognitionFactsSchema } from '@/schemas/nodeFacts';
 import { containsSensitivePattern, redactSensitiveText } from '@/lib/proxies/namingSanitize';
 import { buildSourceAliasScope, type TypedHandleScope } from '@/lib/proxies/handleScopes';

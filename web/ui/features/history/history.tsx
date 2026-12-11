@@ -1,6 +1,6 @@
 'use client';
 
-import { createElement, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
+import { createElement, memo, useCallback, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import Link from 'next/link';
 import { Button as UiButton } from '@ui-sdk/react/button';
 import {
@@ -44,24 +44,51 @@ import {
 
 const PAGE = LEDGER_PAGE;
 
-/* ─── clock (re-renders relative times every 30s while tab is visible) ── */
+/* ─── clock (single shared 30s timer for leaf time displays while visible) ── */
+
+const clockListeners = new Set<() => void>();
+let clockTimer: number | null = null;
+let clockOnVisible: (() => void) | null = null;
+
+function notifyClock() {
+  for (const listener of clockListeners) listener();
+}
 
 const subscribeClock = (tick: () => void) => {
-  const run = () => {
-    if (typeof document === 'undefined' || document.visibilityState === 'visible') tick();
-  };
-  const timer = window.setInterval(run, 30_000);
-  const onVisible = () => {
-    if (document.visibilityState === 'visible') tick();
-  };
-  document.addEventListener('visibilitychange', onVisible);
+  clockListeners.add(tick);
+  if (clockTimer === null && typeof window !== 'undefined') {
+    clockTimer = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') notifyClock();
+    }, 30_000);
+    clockOnVisible = () => {
+      if (document.visibilityState === 'visible') notifyClock();
+    };
+    document.addEventListener('visibilitychange', clockOnVisible);
+  }
   return () => {
-    window.clearInterval(timer);
-    document.removeEventListener('visibilitychange', onVisible);
+    clockListeners.delete(tick);
+    if (clockListeners.size === 0 && clockTimer !== null) {
+      window.clearInterval(clockTimer);
+      clockTimer = null;
+      if (clockOnVisible) {
+        document.removeEventListener('visibilitychange', clockOnVisible);
+        clockOnVisible = null;
+      }
+    }
   };
 };
 const readClock = () => Math.floor(Date.now() / 30_000) * 30_000;
 const useNow = () => useSyncExternalStore(subscribeClock, readClock, () => 0);
+
+function RelativeTime({ ts }: { ts: number }) {
+  const now = useNow();
+  return <>{relativeTime(ts, now || undefined)}</>;
+}
+
+function DayLabel({ ts }: { ts: number }) {
+  const now = useNow();
+  return <>{dayLabel(ts, now)}</>;
+}
 
 /* ─── data: first page in the query cache, older pages appended by cursor ── */
 
@@ -111,11 +138,14 @@ function useLedger() {
 /* ─── page ───────────────────────────────────────────────────────────── */
 
 export function HistoryPage() {
-  const now = useNow();
   const { head, events, cursor, loadMore, loadingMore } = useLedger();
   const { data: profiles } = useProfiles();
   const [busyId, setBusyId] = useState<string | null>(null);
 
+  const profilesById = useMemo(
+    () => (profiles ? new Map(profiles.map((p) => [p.id, p])) : undefined),
+    [profiles],
+  );
   const days = useMemo(() => {
     const groups: Array<{ key: string; ts: number; events: AuditEvent[] }> = [];
     for (const event of events) {
@@ -127,8 +157,20 @@ export function HistoryPage() {
     return groups;
   }, [events]);
   const loadedIds = useMemo(() => new Set(events.map((e) => e.id)), [events]);
+  const dataViewItems = useMemo(
+    () =>
+      events.map((event) => {
+        const state = event.undone_by ? '已撤销' : canUndo(event) ? '可撤销' : '仅记录';
+        const target = event.target && 'name' in event.target && event.target.name ? ` · ${event.target.name}` : '';
+        return {
+          value: event.id,
+          label: `${clockTime(event.ts)} · ${eventTitle(event.op)}${target} · ${actorLabel(event.actor)} · ${state}`,
+        };
+      }),
+    [events],
+  );
 
-  const undo = async (event: AuditEvent) => {
+  const undo = useCallback(async (event: AuditEvent) => {
     const title = eventTitle(event.op);
     const ok = await confirmAction({
       title: '撤销这条操作？',
@@ -150,9 +192,9 @@ export function HistoryPage() {
       setBusyId(null);
       refreshShared();
     }
-  };
+  }, []);
 
-  const jumpTo = (id: string) => {
+  const jumpTo = useCallback((id: string) => {
     const node = document.getElementById(`ev-${id}`);
     if (!node) return;
     node.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -160,7 +202,7 @@ export function HistoryPage() {
       [{ backgroundColor: 'var(--accent-soft)' }, { backgroundColor: 'var(--accent-soft)', offset: 0.4 }, { backgroundColor: 'transparent' }],
       { duration: 1600, easing: 'ease-out' },
     );
-  };
+  }, []);
 
   return (
     <Page width="narrow">
@@ -205,20 +247,15 @@ export function HistoryPage() {
         <DataView
           label="操作历史列表"
           summary={`已加载 ${events.length} 条记录${cursor ? '（还有更早记录）' : ''}`}
-          items={events.map((event) => {
-            const state = event.undone_by ? '已撤销' : canUndo(event) ? '可撤销' : '仅记录';
-            const target = event.target && 'name' in event.target && event.target.name ? ` · ${event.target.name}` : '';
-            return {
-              value: event.id,
-              label: `${clockTime(event.ts)} · ${eventTitle(event.op)}${target} · ${actorLabel(event.actor)} · ${state}`,
-            };
-          })}
+          items={dataViewItems}
         >
           <div className="flex flex-col gap-8">
             {days.map((day) => (
               <section key={day.key} className="flex animate-rise flex-col gap-2.5">
                 <h2 className="flex items-baseline justify-between px-1">
-                  <span className="text-[15px] font-semibold tracking-tight text-ink">{dayLabel(day.ts, now)}</span>
+                  <span className="text-[15px] font-semibold tracking-tight text-ink">
+                    <DayLabel ts={day.ts} />
+                  </span>
                   <span className="tnum text-xs text-ink-3">{day.events.length} 条</span>
                 </h2>
                 <Card as="div" className="overflow-hidden">
@@ -227,11 +264,11 @@ export function HistoryPage() {
                       <EventRow
                         key={event.id}
                         event={event}
-                        now={now}
-                        profiles={profiles}
+                        profilesById={profilesById}
                         busy={busyId === event.id}
-                        onUndo={() => void undo(event)}
-                        onJump={loadedIds.has(event.undoes ?? '') ? () => jumpTo(event.undoes!) : undefined}
+                        canJump={loadedIds.has(event.undoes ?? '')}
+                        onUndo={undo}
+                        onJump={jumpTo}
                       />
                     ))}
                   </ol>
@@ -256,20 +293,20 @@ export function HistoryPage() {
 
 /* ─── one ledger row ─────────────────────────────────────────────────── */
 
-function EventRow({
+const EventRow = memo(function EventRow({
   event,
-  now,
-  profiles,
+  profilesById,
   busy,
+  canJump,
   onUndo,
   onJump,
 }: {
   event: AuditEvent;
-  now: number;
-  profiles: Profile[] | undefined;
+  profilesById: Map<string, Profile> | undefined;
   busy: boolean;
-  onUndo: () => void;
-  onJump?: () => void;
+  canJump: boolean;
+  onUndo: (event: AuditEvent) => void;
+  onJump: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
   const icon = event.undoes ? CornerUpLeft : event.target?.kind === 'naming-source' ? Wand2 : opIcon(event.op);
@@ -300,7 +337,7 @@ function EventRow({
             {eventTitle(event.op)}
           </span>
           {undone && <Badge icon={Undo2}>已撤销</Badge>}
-          <ProfileTag event={event} profiles={profiles} />
+          <ProfileTag event={event} profilesById={profilesById} />
         </div>
         <div className="mt-1 min-w-0 text-xs text-ink-2">
           <Subject event={event} />
@@ -310,14 +347,16 @@ function EventRow({
           <span className="text-ink-4">·</span>
           <span data-agent-hidden>
             <Tooltip content={exactTime(event.ts)}>
-              <span>{relativeTime(event.ts, now || undefined)}</span>
+              <span>
+                <RelativeTime ts={event.ts} />
+              </span>
             </Tooltip>
           </span>
           {event.undoes && (
             <>
               <span className="text-ink-4">·</span>
-              {onJump ? (
-                <UiButton type="button" onClick={onJump} className="font-medium text-accent hover:underline">
+              {canJump ? (
+                <UiButton type="button" onClick={() => onJump(event.undoes!)} className="font-medium text-accent hover:underline">
                   撤销了另一条操作
                 </UiButton>
               ) : (
@@ -345,19 +384,19 @@ function EventRow({
       </div>
       {canUndo(event) && (
         <div className="shrink-0">
-          <Button size="sm" variant="ghost" icon={Undo2} loading={busy} onClick={onUndo}>
+          <Button size="sm" variant="ghost" icon={Undo2} loading={busy} onClick={() => void onUndo(event)}>
             撤销
           </Button>
         </div>
       )}
     </li>
   );
-}
+});
 
-function ProfileTag({ event, profiles }: { event: AuditEvent; profiles: Profile[] | undefined }) {
+function ProfileTag({ event, profilesById }: { event: AuditEvent; profilesById: Map<string, Profile> | undefined }) {
   if (event.scope === 'global') return <Badge icon={Globe}>全局</Badge>;
-  if (!event.profileId || !profiles) return null;
-  const profile = profiles.find((p) => p.id === event.profileId);
+  if (!event.profileId || !profilesById) return null;
+  const profile = profilesById.get(event.profileId);
   if (!profile) {
     // Naming events carry an opaque profile handle, not an id — nothing to show.
     return event.target?.kind === 'naming-source' ? null : <Badge tone="outline">已删除的配置文件</Badge>;

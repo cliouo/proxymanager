@@ -39,12 +39,28 @@ function makeMemoryStorage(): SessionStorageLike & { data: Record<string, unknow
   const data: Record<string, unknown> = {};
   return {
     data,
-    async get(key: string) {
-      return key in data ? { [key]: structuredClone(data[key]) } : {};
+    async get(keys?: string | string[] | null) {
+      if (keys == null) {
+        return structuredClone(data);
+      }
+      if (Array.isArray(keys)) {
+        const out: Record<string, unknown> = {};
+        for (const k of keys) {
+          if (k in data) out[k] = structuredClone(data[k]);
+        }
+        return out;
+      }
+      return keys in data ? { [keys]: structuredClone(data[keys]) } : {};
     },
     async set(items: Record<string, unknown>) {
       for (const [k, v] of Object.entries(items)) {
         data[k] = structuredClone(v);
+      }
+    },
+    async remove(keys: string | string[]) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) {
+        delete data[k];
       }
     },
   };

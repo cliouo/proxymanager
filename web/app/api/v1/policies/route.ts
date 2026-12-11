@@ -1,19 +1,15 @@
 import { mergePolicyUniverse } from '@/lib/engine/parser';
+import { weakEtagMatches } from '@/lib/http/etag';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
+import { runWithKnownConfigVersion } from '@/lib/redis/l1EntityCache';
 import { getBaseMeta } from '@/lib/repos/baseRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { resolveScopeProfile } from '@/lib/profileScope';
-import { frontPoolGroupNames } from '@/schemas';
+import { frontPoolGroupNames } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
-
-function weakEtagMatches(ifNoneMatch: string | null, etag: string): boolean {
-  if (!ifNoneMatch) return false;
-  const target = etag.replace(/^W\//, '');
-  return ifNoneMatch.split(',').some((part) => part.trim().replace(/^W\//, '') === target);
-}
 
 /**
  * 规则 policy 的合法目标全集：托管策略组(hash，rank 序)在前，其后是
@@ -26,28 +22,26 @@ function weakEtagMatches(ifNoneMatch: string | null, etag: string): boolean {
  * 选择器隐藏——校验侧仍接受,避免已有引用保存时硬报错。
  */
 export const GET = withProblemDetails(async (request: Request) => {
-  const { id: profileId } = await resolveScopeProfile(request);
-  const ifNoneMatch = request.headers.get('if-none-match');
-  if (ifNoneMatch) {
-    const version = await getConfigVersion();
-    const etag = `W/"v${version}-policies-${profileId}"`;
-    if (weakEtagMatches(ifNoneMatch, etag)) {
-      return new Response(null, {
-        status: 304,
-        headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
-      });
-    }
-  }
-  const [base, groups, version] = await Promise.all([
-    getBaseMeta(profileId),
-    listProxyGroups(profileId),
+  const [{ id: profileId }, version] = await Promise.all([
+    resolveScopeProfile(request),
     getConfigVersion(),
   ]);
+  const etag = `W/"v${version}-policies-${profileId}"`;
+  if (weakEtagMatches(request.headers.get('if-none-match'), etag)) {
+    return new Response(null, {
+      status: 304,
+      headers: { ETag: etag, 'Cache-Control': 'private, no-cache' },
+    });
+  }
+  const {
+    data: [base, groups],
+  } = await runWithKnownConfigVersion(version, () =>
+    Promise.all([getBaseMeta(profileId), listProxyGroups(profileId)]),
+  );
   if (!base) {
     throw ProblemDetailsError.notFound('Base config has not been initialized yet.');
   }
   const pools = frontPoolGroupNames(groups);
-  const etag = `W/"v${version}-policies-${profileId}"`;
   return Response.json(
     {
       data: mergePolicyUniverse(

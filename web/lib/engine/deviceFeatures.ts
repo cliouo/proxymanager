@@ -1,12 +1,7 @@
 import { isMap, isSeq, parseDocument, type Document, type YAMLSeq } from 'yaml';
 import { ConfigValidationError } from '@/lib/config/errors';
-import {
-  RuleCreateSchema,
-  ruleLine,
-  tailscaleServiceRouteKey,
-  type DeviceFeatures,
-  type TailscaleDeviceFeature,
-} from '@/schemas';
+import { RuleCreateSchema, ruleLine } from '@/schemas/rule';
+import { tailscaleServiceRouteKey, type DeviceFeatures, type TailscaleDeviceFeature } from '@/schemas/device';
 
 export const TAILNET_CIDR = '100.64.0.0/10';
 export const DEFAULT_TAILSCALE_GROUP_NAME = 'Tailscale';
@@ -178,37 +173,24 @@ function cidrLines(
   });
 }
 
+export function hasEnabledDeviceFeatures(features: DeviceFeatures): boolean {
+  return Boolean(features.tailscale) || (features.tailscaleInstances?.length ?? 0) > 0;
+}
+
 /**
- * Inject typed device-only features into a patched final document.
- *
- * The function is deliberately pure and byte-identical when no feature is enabled.
- * Tailscale routes are explicit device overrides, so they are inserted at the
- * beginning of the final rule list. Putting them merely before MATCH is not
- * sufficient: an earlier shared IP-CIDR/DIRECT rule could silently shadow the
- * device route while every structural validator still passes.
- *
- * Ordering inside the injected block: exact `IP + port` service rules first
- * (they are the narrowest), then broad tailnet/CIDR rules. A device that mixes
- * a legacy CIDR instance with a service instance therefore still sends a named
- * service to its own instance.
+ * Inject typed device-only features into an already-parsed YAML `Document`
+ * in-place, returning the same document. Used by `buildDeviceConfigFull` to
+ * avoid an extra full-document stringify + re-parse pass when Tailscale
+ * features are enabled alongside a device patch.
  */
-export function emitDeviceFeaturesYaml(
-  content: string,
+export function emitDeviceFeaturesOnDocument(
+  doc: Document,
   features: DeviceFeatures,
   deviceLabel: string,
-): string {
+): Document {
   const legacyFeature = features.tailscale;
   const additional = features.tailscaleInstances ?? [];
-  if (!legacyFeature && additional.length === 0) return content;
-
-  const doc = parseDocument(content);
-  if (doc.errors.length > 0) {
-    throw featureIssue(
-      'device_feature_shared_unparsable',
-      `设备「${deviceLabel}」的共享渲染产物不是合法 YAML。`,
-      '$',
-    );
-  }
+  if (!legacyFeature && additional.length === 0) return doc;
 
   const proxies = sequence(doc, 'proxies');
   if (hasLegacyTailscale(proxies)) {
@@ -324,5 +306,38 @@ export function emitDeviceFeaturesYaml(
   const lines = [...serviceLines, ...cidrRuleLines];
   rules.items.splice(0, 0, ...lines.map((line) => doc.createNode(line)));
 
-  return doc.toString();
+  return doc;
+}
+
+/**
+ * Inject typed device-only features into a patched final document.
+ *
+ * The function is deliberately pure and byte-identical when no feature is enabled.
+ * Tailscale routes are explicit device overrides, so they are inserted at the
+ * beginning of the final rule list. Putting them merely before MATCH is not
+ * sufficient: an earlier shared IP-CIDR/DIRECT rule could silently shadow the
+ * device route while every structural validator still passes.
+ *
+ * Ordering inside the injected block: exact `IP + port` service rules first
+ * (they are the narrowest), then broad tailnet/CIDR rules. A device that mixes
+ * a legacy CIDR instance with a service instance therefore still sends a named
+ * service to its own instance.
+ */
+export function emitDeviceFeaturesYaml(
+  content: string,
+  features: DeviceFeatures,
+  deviceLabel: string,
+): string {
+  if (!hasEnabledDeviceFeatures(features)) return content;
+
+  const doc = parseDocument(content);
+  if (doc.errors.length > 0) {
+    throw featureIssue(
+      'device_feature_shared_unparsable',
+      `设备「${deviceLabel}」的共享渲染产物不是合法 YAML。`,
+      '$',
+    );
+  }
+
+  return emitDeviceFeaturesOnDocument(doc, features, deviceLabel).toString();
 }

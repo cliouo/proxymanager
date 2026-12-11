@@ -12,7 +12,8 @@ import {
 import { targetFromSettings } from '@/lib/backend';
 import {
   getCachedAnchorRules,
-  getOriginSnapshot,
+  getProfilesSnapshot,
+  getProfileTargetSnapshot,
   saveCachedAnchorRules,
   saveProfilesSnapshot,
   saveProfileTargetSnapshot,
@@ -22,7 +23,13 @@ import {
   findCoveringRule,
   type CoveringRuleIndex,
 } from '@/lib/covering-rules';
-import { send, type BackendProfile, type BackendRule, type SpeedtestForDomain } from '@/lib/messages';
+import {
+  send,
+  type BackendProfile,
+  type BackendRule,
+  type ExtensionBootstrap,
+  type SpeedtestForDomain,
+} from '@/lib/messages';
 import {
   clearRecentWrites,
   getRecentWrites,
@@ -150,16 +157,19 @@ export default function PopupApp() {
         const origin = originOf(s.backendUrl);
         let seededOffline = false;
         if (origin) {
-          const snapshot = await getOriginSnapshot(origin);
-          if (snapshot) {
-            if (snapshot.profiles.length > 0) setProfiles(snapshot.profiles);
-            const cachedProfile = s.profileId ? snapshot.byProfile[s.profileId] : undefined;
-            if (cachedProfile) {
-              setTargetPolicies(cachedProfile.policies);
-              setTargetAnchors(cachedProfile.anchors);
-              setTargetReady(true);
-              seededOffline = true;
-            }
+          // 0ms local SWR render from per-key chrome.storage.local snapshots.
+          const [cachedProfiles, cachedProfile] = await Promise.all([
+            getProfilesSnapshot(origin),
+            s.profileId ? getProfileTargetSnapshot(origin, s.profileId) : Promise.resolve(null),
+          ]);
+          if (cachedProfiles && cachedProfiles.length > 0) {
+            setProfiles(cachedProfiles);
+          }
+          if (cachedProfile) {
+            setTargetPolicies(cachedProfile.policies);
+            setTargetAnchors(cachedProfile.anchors);
+            setTargetReady(true);
+            seededOffline = true;
           }
           // Even before a snapshot exists, allow immediate local Clash speedtests
           // if the user already has saved profile, candidateGroups & defaultAnchor.
@@ -171,22 +181,68 @@ export default function PopupApp() {
           }
         }
 
-        // Background SWR revalidation — never blocks initial render or local Clash speedtests.
+        // Always fire ONE conditional bootstrap request immediately (NO blind TTL —
+        // preserves instant read-your-own-writes after Web UI edits while leveraging
+        // server ETag 304 and never blocking initial 0ms render).
+        const bootSeq = ++profileSequence.current;
         void (async () => {
           try {
-            const available = await send<BackendProfile[]>({ type: 'getProfiles' });
-            setProfiles(available);
-            if (origin) void saveProfilesSnapshot(origin, available);
+            const boot = await send<ExtensionBootstrap>({
+              type: 'getBootstrap',
+              profileId: s.profileId || undefined,
+            });
+            if (bootSeq !== profileSequence.current) return;
+            setProfiles(boot.profiles);
+            if (origin) void saveProfilesSnapshot(origin, boot.profiles);
+
             const profile = s.profileId
-              ? available.find((p) => p.id === s.profileId)
-              : available.find((p) => p.name === 'default');
-            if (profile) {
-              await bindProfile(s, profile, { background: seededOffline });
-            } else {
+              ? boot.profiles.find((p) => p.id === s.profileId)
+              : (boot.activeProfileId
+                  ? boot.profiles.find((p) => p.id === boot.activeProfileId)
+                  : undefined) ?? boot.profiles.find((p) => p.name === 'default');
+
+            if (!profile) {
               setTargetReady(false);
               setError('请选择目标 Profile；当前选择不存在时不会自动回退。');
+              return;
+            }
+
+            if (boot.activeProfileId === profile.id) {
+              const changed = s.profileId !== profile.id;
+              const baseSettings: Settings = {
+                ...s,
+                profileId: profile.id,
+                profileName: profile.name,
+                candidateGroups: changed ? [] : s.candidateGroups,
+                defaultAnchor: changed ? '' : s.defaultAnchor,
+              };
+              const verified: Settings = {
+                ...baseSettings,
+                candidateGroups: baseSettings.candidateGroups.filter((p) =>
+                  boot.policies.includes(p),
+                ),
+                defaultAnchor: boot.anchors.includes(baseSettings.defaultAnchor)
+                  ? baseSettings.defaultAnchor
+                  : '',
+              };
+              if (origin) {
+                void saveProfileTargetSnapshot(origin, profile.id, boot.policies, boot.anchors);
+              }
+              if (!settingsEqual(s, verified)) {
+                setSettings(verified);
+                await saveSettings(verified);
+              }
+              if (bootSeq !== profileSequence.current) return;
+              setTargetPolicies(boot.policies);
+              setTargetAnchors(boot.anchors);
+              setTargetReady(true);
+              setError(null);
+              setSyncWarning(null);
+            } else {
+              await bindProfile(s, profile, { background: seededOffline });
             }
           } catch (err) {
+            if (bootSeq !== profileSequence.current) return;
             const msg = err instanceof Error ? err.message : String(err);
             if (seededOffline) {
               setSyncWarning(`离线/缓存模式：后端同步失败（${msg}），仍可进行本地测速。`);
@@ -229,8 +285,7 @@ export default function PopupApp() {
 
     const origin = originOf(next.backendUrl);
     if (changed && origin) {
-      const snapshot = await getOriginSnapshot(origin);
-      const cachedProfile = snapshot?.byProfile[profile.id];
+      const cachedProfile = await getProfileTargetSnapshot(origin, profile.id);
       if (cachedProfile && seq === profileSequence.current) {
         setTargetPolicies(cachedProfile.policies);
         setTargetAnchors(cachedProfile.anchors);
@@ -243,11 +298,27 @@ export default function PopupApp() {
     }
 
     try {
-      const target = targetFromSettings(next);
-      const [policies, anchors] = await Promise.all([
-        send<string[]>({ type: 'getPolicies', target }),
-        send<string[]>({ type: 'getAnchors', target }),
-      ]);
+      let policies: string[];
+      let anchors: string[];
+      const boot = await send<ExtensionBootstrap>({
+        type: 'getBootstrap',
+        profileId: profile.id,
+      });
+      if (seq !== profileSequence.current) return;
+      if (boot.profiles.length > 0) {
+        setProfiles(boot.profiles);
+        if (origin) void saveProfilesSnapshot(origin, boot.profiles);
+      }
+      if (boot.activeProfileId === profile.id) {
+        policies = boot.policies;
+        anchors = boot.anchors;
+      } else {
+        const target = targetFromSettings(next);
+        [policies, anchors] = await Promise.all([
+          send<string[]>({ type: 'getPolicies', target }),
+          send<string[]>({ type: 'getAnchors', target }),
+        ]);
+      }
       if (seq !== profileSequence.current) return;
       if (origin) {
         void saveProfileTargetSnapshot(origin, profile.id, policies, anchors);
@@ -342,7 +413,6 @@ export default function PopupApp() {
             anchor: trimmed,
             target,
           });
-          if (origin) void saveCachedAnchorRules(origin, profileId, trimmed, rules);
           setAnchorRules((prev) => {
             const next = new Map(prev);
             next.set(key, {

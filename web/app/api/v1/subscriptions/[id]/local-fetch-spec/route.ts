@@ -1,11 +1,7 @@
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getSubscription } from '@/lib/services/subscriptionService';
-import {
-  effectiveFetchIdentityRevision,
-  effectiveSubscriptionCustomHeaders,
-  subscriptionUserAgent,
-} from '@/schemas';
+import { effectiveFetchIdentityRevision, effectiveSubscriptionCustomHeaders, subscriptionUserAgent } from '@/schemas/subscription';
 
 export const dynamic = 'force-dynamic';
 
