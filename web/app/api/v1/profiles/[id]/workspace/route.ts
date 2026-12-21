@@ -43,6 +43,9 @@ const FLOW_CATEGORY: Record<string, { id: string; label: string }> = {
   'DST-PORT': { id: 'cat:port', label: '端口与协议' },
   'SRC-PORT': { id: 'cat:port', label: '端口与协议' },
   NETWORK: { id: 'cat:port', label: '端口与协议' },
+  AND: { id: 'cat:logic', label: '逻辑组合' },
+  OR: { id: 'cat:logic', label: '逻辑组合' },
+  NOT: { id: 'cat:logic', label: '逻辑组合' },
   MATCH: { id: 'cat:match', label: '兜底 MATCH' },
 };
 

@@ -64,6 +64,18 @@ describe('renderRule', () => {
       renderRule(makeRule({ type: 'MATCH', value: '', policy: '默认', options: ['no-resolve'] })),
     ).toBe('MATCH,默认');
   });
+
+  it('formats AND/OR/NOT logic rules as type,payload,policy', () => {
+    expect(
+      renderRule(
+        makeRule({
+          type: 'AND',
+          value: '((NETWORK,UDP),(DST-PORT,3478))',
+          policy: 'DIRECT',
+        }),
+      ),
+    ).toBe('AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT');
+  });
 });
 
 describe('renderBase', () => {
@@ -218,5 +230,42 @@ describe('renderBase', () => {
     const result = renderBase(FIXTURE, rules);
     const map = Object.fromEntries(result.anchorsApplied.map((s) => [s.anchor, s.ruleCount]));
     expect(map).toEqual({ prelude: 0, manual: 2, late: 1 });
+  });
+
+  it('emits rule-providers for RULE-SET references nested inside AND/OR/NOT rules', () => {
+    const base = [
+      'mode: rule',
+      '# === RULE-PROVIDERS ===',
+      'rules:',
+      '  # === ANCHOR: manual ===',
+    ].join('\n');
+    const result = renderBase(
+      base,
+      [
+        makeRule({
+          id: 'logic-rs',
+          anchor: 'manual',
+          type: 'AND',
+          value: '((RULE-SET,cn_domain),(NETWORK,TCP))',
+          policy: 'DIRECT',
+        }),
+      ],
+      {
+        providers: [
+          {
+            id: 'rs-1',
+            name: 'cn_domain',
+            source: 'local',
+            format: 'yaml',
+            behavior: 'domain',
+            content: 'payload:\n  - +.cn\n',
+            updated_at: 1,
+          },
+        ],
+      },
+    );
+    expect(result.ruleProvidersApplied).toEqual(['cn_domain']);
+    expect(result.content).toContain('cn_domain:');
+    expect(result.content).toContain('- AND,((RULE-SET,cn_domain),(NETWORK,TCP)),DIRECT');
   });
 });

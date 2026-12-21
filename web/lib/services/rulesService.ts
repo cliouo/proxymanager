@@ -1,4 +1,5 @@
 import { mergePolicyUniverse, parseBase, type ParsedBase } from '@/lib/engine/parser';
+import { managedRuleSetReferences, ruleMayReferenceRuleSet } from '@/lib/engine/ruleSetReferences';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { getBase } from '@/lib/repos/baseRepo';
 import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
@@ -51,19 +52,29 @@ export async function loadProviderNames(): Promise<Set<string>> {
 }
 
 /**
- * A RULE-SET rule's `value` must name a rule-set in the library (otherwise the
- * renderer can't emit a `rule-providers:` declaration for it and mihomo errors
- * at load). No-op for every other rule type.
+ * A RULE-SET rule (or a logic rule nesting RULE-SET) must name rule-sets in
+ * the library (otherwise the renderer can't emit a `rule-providers:`
+ * declaration for it and mihomo errors at load). No-op for other rule types.
  */
 export function ensureValidRuleSetRef(
   rule: Pick<Rule, 'type' | 'value'>,
   providerNames: Set<string>,
 ): void {
-  if (rule.type !== 'RULE-SET') return;
-  if (!rule.value || !providerNames.has(rule.value)) {
-    throw ProblemDetailsError.unprocessable(
-      `RULE-SET 规则引用的规则集 "${rule.value}" 不存在于规则集库；请先到「规则集」页创建，或从下拉中选择已有的。`,
-    );
+  if (rule.type === 'RULE-SET') {
+    if (!rule.value || !providerNames.has(rule.value)) {
+      throw ProblemDetailsError.unprocessable(
+        `RULE-SET 规则引用的规则集 "${rule.value}" 不存在于规则集库；请先到「规则集」页创建，或从下拉中选择已有的。`,
+      );
+    }
+    return;
+  }
+  if (!ruleMayReferenceRuleSet(rule.type)) return;
+  for (const name of managedRuleSetReferences(rule)) {
+    if (!providerNames.has(name)) {
+      throw ProblemDetailsError.unprocessable(
+        `逻辑规则引用的规则集 "${name}" 不存在于规则集库；请先到「规则集」页创建，或修改为已有的规则集名。`,
+      );
+    }
   }
 }
 

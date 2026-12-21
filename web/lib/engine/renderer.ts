@@ -3,7 +3,10 @@ import { parse, stringify } from 'yaml';
 import { compareRulesForEffectiveOrder, type Rule } from '@/schemas/rule';
 import type { RuleSet } from '@/schemas/ruleSet';
 import { parseBaseDocument } from './parser';
-import { collectRuleSetReferencesFromRuleLine } from './ruleSetReferences';
+import {
+  collectRuleSetReferencesFromManagedRule,
+  collectRuleSetReferencesFromRuleLine,
+} from './ruleSetReferences';
 
 export interface AnchorStats {
   anchor: string;
@@ -70,11 +73,11 @@ export function groupRulesByAnchor(rules: Rule[]): Map<string, Rule[]> {
   return byAnchor;
 }
 
-/** Provider names referenced by RULE-SET rules among the given (already-active) rules. */
+/** Provider names referenced by RULE-SET rules (including nested inside AND/OR/NOT) among the given (already-active) rules. */
 export function referencedProviderNames(rules: Rule[]): Set<string> {
   const refs = new Set<string>();
   for (const rule of rules) {
-    if (rule.type === 'RULE-SET' && rule.value) refs.add(rule.value);
+    collectRuleSetReferencesFromManagedRule(rule, refs);
   }
   return refs;
 }

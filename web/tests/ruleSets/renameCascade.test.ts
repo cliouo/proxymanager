@@ -142,6 +142,25 @@ describe('rule-set rename cascade (P0-1)', () => {
     await svc.patchRuleSet('rs1', { name: 'ads', content: 'payload: [DOMAIN,a.com]' });
     expect(lastCommit().ruleWrites ?? []).toHaveLength(0);
   });
+
+  it('cascades rename into RULE-SET clauses nested inside AND/OR/NOT rules without touching regexes', async () => {
+    rulesByProfile.p1 = [
+      rule({
+        type: 'AND',
+        value: '((RULE-SET,ads),(OR,((RULE-SET,ads,no-resolve),(DOMAIN-REGEX,RULE-SET,ads))))',
+        policy: 'REJECT',
+      }),
+    ];
+    bracketState.rules = rulesByProfile.p1;
+
+    await svc.patchRuleSet('rs1', { name: 'ads-v2' });
+
+    const p1 = cascadeFor('p1');
+    expect(p1).toHaveLength(1);
+    expect(p1[0].value).toBe(
+      '((RULE-SET,ads-v2),(OR,((RULE-SET,ads-v2,no-resolve),(DOMAIN-REGEX,RULE-SET,ads))))',
+    );
+  });
 });
 
 /* ─── 共享资源写入闸口（本轮修复） ──────────────────────────────────── */

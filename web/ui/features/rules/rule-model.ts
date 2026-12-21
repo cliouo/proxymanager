@@ -6,7 +6,7 @@ export interface RuleTypeMeta {
   label: string;
   hint: string;
   placeholder: string;
-  family: 'domain' | 'ip' | 'set' | 'geo' | 'port' | 'process' | 'other' | 'match';
+  family: 'domain' | 'ip' | 'set' | 'geo' | 'port' | 'process' | 'logic' | 'other' | 'match';
   options?: boolean;
 }
 
@@ -27,6 +27,24 @@ export const RULE_TYPES: Record<RuleType, RuleTypeMeta> = {
   'PROCESS-NAME': { label: '进程名', hint: '发起连接的程序名（桌面端）', placeholder: 'Telegram', family: 'process' },
   'PROCESS-PATH': { label: '进程路径', hint: '发起连接的程序完整路径', placeholder: '/Applications/Telegram.app/…', family: 'process' },
   NETWORK: { label: '网络协议', hint: 'TCP 或 UDP', placeholder: 'UDP', family: 'other' },
+  AND: {
+    label: '逻辑与',
+    hint: '括号内的所有子条件同时命中，如 ((NETWORK,UDP),(DST-PORT,3478))',
+    placeholder: '((NETWORK,UDP),(DST-PORT,3478))',
+    family: 'logic',
+  },
+  OR: {
+    label: '逻辑或',
+    hint: '括号内的任意子条件命中即可，如 ((DST-PORT,80),(DST-PORT,443))',
+    placeholder: '((DST-PORT,80),(DST-PORT,443))',
+    family: 'logic',
+  },
+  NOT: {
+    label: '逻辑非',
+    hint: '单个子条件不命中时匹配，如 ((DOMAIN-SUFFIX,cn))',
+    placeholder: '((DOMAIN-SUFFIX,cn))',
+    family: 'logic',
+  },
   MATCH: { label: '兜底', hint: '前面都没命中时的去向，必须是最后一条', placeholder: '', family: 'match' },
 };
 
@@ -36,23 +54,130 @@ export const RULE_TYPE_ORDER = Object.keys(RULE_TYPES) as RuleType[];
 
 const IPV4 = /^(25[0-5]|2[0-4]\d|1?\d?\d)(\.(25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
 const DOMAIN_RE = /^(?=.{1,253}$)(?:[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\.)+[a-z0-9-]{2,63}$/i;
+const LOGIC_TYPES = new Set<string>(['AND', 'OR', 'NOT']);
+const VALID_RULE_OPTIONS = new Set(['no-resolve', 'src']);
+const YAML_HEADER_RE = /^(?:rules|payload)\s*:\s*$/i;
+const MAX_LOGIC_EVAL_DEPTH = 16;
 
 export interface Detected {
   type: RuleType;
   value: string;
+  policy?: string;
+  options?: string[];
   note?: string;
 }
 
-/** Guess the rule type for a pasted value (domain, URL, IP, CIDR, port, geosite:xx …). */
+/** Split pasted text into candidate rule lines, skipping blank lines, comments, and `rules:` / `payload:` headers. */
+export function extractPastedRuleLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line !== '' && !line.startsWith('#') && !YAML_HEADER_RE.test(line));
+}
+
+function stripYamlListPrefix(raw: string): string {
+  let value = raw.trim();
+  if (/^-\s+/.test(value)) value = value.replace(/^-\s+/, '').trim();
+  if (
+    (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+    (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+  ) {
+    value = value.slice(1, -1).trim();
+  }
+  return value;
+}
+
+function parseLogicPayloadAndPolicy(rest: string): { value: string; policy?: string } {
+  let depth = 0;
+  let balancedClose = -1;
+  for (let i = 0; i < rest.length; i += 1) {
+    const ch = rest[i];
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth < 0) return { value: rest };
+      if (depth === 0) balancedClose = i;
+    }
+  }
+  if (depth === 0 && balancedClose >= 0 && balancedClose < rest.length - 1) {
+    const trailing = rest.slice(balancedClose + 1).trim();
+    if (trailing.startsWith(',')) {
+      const candidatePolicy = trailing.slice(1).trim();
+      if (candidatePolicy && !candidatePolicy.includes(',')) {
+        return {
+          value: rest.slice(0, balancedClose + 1).trim(),
+          policy: candidatePolicy,
+        };
+      }
+    }
+  }
+  return { value: rest };
+}
+
+function parseExplicitRuleLine(value: string): Detected | null {
+  const firstComma = value.indexOf(',');
+  if (firstComma <= 0) return null;
+  const head = value.slice(0, firstComma).trim().toUpperCase();
+  if (!(RULE_TYPE_ORDER as string[]).includes(head)) return null;
+
+  const type = head as RuleType;
+  const rest = value.slice(firstComma + 1).trim();
+  if (type === 'MATCH') {
+    const policy = rest.split(',')[0]?.trim();
+    return { type: 'MATCH', value: '', ...(policy ? { policy } : {}) };
+  }
+  if (!rest) return null;
+
+  if (LOGIC_TYPES.has(type)) {
+    const { value: payload, policy } = parseLogicPayloadAndPolicy(rest);
+    if (!payload) return null;
+    return { type, value: payload, ...(policy ? { policy } : {}) };
+  }
+
+  if (type === 'DOMAIN-REGEX') {
+    const parts = rest.split(',');
+    const last = parts[parts.length - 1]?.trim() ?? '';
+    if (parts.length >= 2 && last !== '' && !/[\\^$*+?()[\]{}|]/.test(last)) {
+      const payload = parts.slice(0, -1).join(',').trim();
+      if (payload) return { type, value: payload, policy: last };
+    }
+    return { type, value: rest };
+  }
+
+  const parts = rest.split(',').map((p) => p.trim());
+  const payload = parts[0] ?? '';
+  if (!payload) return null;
+
+  const tail = parts.slice(1).filter(Boolean);
+  const supportsOptions = Boolean(RULE_TYPES[type].options);
+  if (supportsOptions && tail.length > 0 && tail.every((t) => VALID_RULE_OPTIONS.has(t.toLowerCase()))) {
+    const options = [...new Set(tail.map((t) => t.toLowerCase()))];
+    return { type, value: payload, options };
+  }
+
+  const policy = tail[0];
+  const options = supportsOptions
+    ? [...new Set(tail.slice(1).map((t) => t.toLowerCase()).filter((t) => VALID_RULE_OPTIONS.has(t)))]
+    : [];
+  return {
+    type,
+    value: payload,
+    ...(policy ? { policy } : {}),
+    ...(options.length > 0 ? { options } : {}),
+  };
+}
+
+/** Guess the rule type for a pasted value (domain, URL, IP, CIDR, port, geosite:xx, or full YAML/Mihomo rule line). */
 export function detectRule(raw: string): Detected | null {
-  let value = raw.trim().replace(/[,，]+$/, '');
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('#') || YAML_HEADER_RE.test(trimmed)) return null;
+
+  let value = stripYamlListPrefix(trimmed).replace(/[,，]+$/, '').trim();
   if (!value) return null;
 
-  // Already a full rule line: TYPE,value[,policy]
-  const parts = value.split(',').map((p) => p.trim());
-  if (parts.length >= 2 && (RULE_TYPE_ORDER as string[]).includes(parts[0].toUpperCase())) {
-    return { type: parts[0].toUpperCase() as RuleType, value: parts[1] };
-  }
+  const explicit = parseExplicitRuleLine(value);
+  if (explicit) return explicit;
 
   const lower = value.toLowerCase();
   if (lower.startsWith('geosite:')) return { type: 'GEOSITE', value: value.slice(8) };
@@ -128,6 +253,66 @@ export function ruleText(rule: Pick<Rule, 'type' | 'value' | 'policy' | 'options
   return [rule.type, rule.value, rule.policy, ...(rule.options ?? [])].join(',');
 }
 
+/* ─── client-side logic helpers & rule-set reference discovery ────────── */
+
+function splitLogicChildren(payload: string): string[] {
+  if (!payload.startsWith('(') || !payload.endsWith(')')) return [];
+  const stack: number[] = [];
+  const ranges: Array<{ start: number; end: number }> = [];
+  for (let index = 0; index < payload.length; index += 1) {
+    if (payload[index] === '(') {
+      stack.push(index);
+    } else if (payload[index] === ')') {
+      const start = stack.pop();
+      if (start === undefined) return [];
+      ranges.push({ start, end: index });
+    }
+  }
+  if (stack.length > 0) return [];
+  ranges.sort((a, b) => a.start - b.start || b.end - a.end);
+  const selected: Array<{ start: number; end: number }> = [];
+  for (const range of ranges) {
+    if (range.start === 0 && range.end === payload.length - 1) continue;
+    if (selected.some((parent) => parent.start < range.start && parent.end > range.end)) continue;
+    selected.push(range);
+  }
+  return selected.map((range) => payload.slice(range.start + 1, range.end));
+}
+
+function parseNestedCondition(raw: string): { type: string; value: string; options: string[] } | null {
+  const firstComma = raw.indexOf(',');
+  if (firstComma <= 0) return null;
+  const type = raw.slice(0, firstComma).trim().toUpperCase();
+  const rest = raw.slice(firstComma + 1).trim();
+  if (!rest) return null;
+  if (LOGIC_TYPES.has(type) || type === 'DOMAIN-REGEX') {
+    return { type, value: rest, options: [] };
+  }
+  const [value, ...options] = rest.split(',').map((p) => p.trim());
+  if (!value) return null;
+  return { type, value, options: options.filter(Boolean) };
+}
+
+/** Collect RULE-SET names referenced directly or inside AND / OR / NOT conditions. */
+export function ruleSetRefsOfRule(rule: Pick<Rule, 'type' | 'value'>, depth = 0): string[] {
+  if (depth > MAX_LOGIC_EVAL_DEPTH) return [];
+  if (rule.type === 'RULE-SET') return rule.value ? [rule.value] : [];
+  if (!LOGIC_TYPES.has(rule.type)) return [];
+  const refs = new Set<string>();
+  for (const child of splitLogicChildren(rule.value.trim())) {
+    const parsed = parseNestedCondition(child);
+    if (!parsed) continue;
+    if (parsed.type === 'RULE-SET') {
+      refs.add(parsed.value);
+    } else if (LOGIC_TYPES.has(parsed.type)) {
+      for (const nested of ruleSetRefsOfRule({ type: parsed.type as RuleType, value: parsed.value }, depth + 1)) {
+        refs.add(nested);
+      }
+    }
+  }
+  return [...refs];
+}
+
 /* ─── client-side matching for the route tester ──────────────────────── */
 
 function ipv4ToInt(ip: string): number | null {
@@ -184,9 +369,10 @@ export function domainEntryMatches(entry: string, host: string): boolean {
 }
 
 export function evaluateRule(
-  rule: Pick<Rule, 'type' | 'value'>,
+  rule: { type: string; value: string },
   probe: Probe,
   ruleSetVerdict?: (name: string) => MatchVerdict,
+  depth = 0,
 ): MatchVerdict {
   const value = rule.value.trim();
   const host = probe.host;
@@ -221,6 +407,30 @@ export function evaluateRule(
       return ruleSetVerdict ? ruleSetVerdict(value) : 'unknown';
     case 'GEOSITE':
       return host ? 'unknown' : 'no';
+    case 'AND':
+    case 'OR':
+    case 'NOT': {
+      if (depth >= MAX_LOGIC_EVAL_DEPTH) return 'unknown';
+      const children = splitLogicChildren(value);
+      if (children.length === 0) return 'unknown';
+      if (rule.type === 'NOT') {
+        if (children.length !== 1) return 'unknown';
+        const parsed = parseNestedCondition(children[0]);
+        if (!parsed) return 'unknown';
+        const verdict = evaluateWithOptions(parsed, probe, ruleSetVerdict, depth + 1);
+        return verdict === 'match' ? 'no' : verdict === 'no' ? 'match' : 'unknown';
+      }
+      let hasUnknown = false;
+      for (const child of children) {
+        const parsed = parseNestedCondition(child);
+        const verdict = parsed ? evaluateWithOptions(parsed, probe, ruleSetVerdict, depth + 1) : 'unknown';
+        if (rule.type === 'AND' && verdict === 'no') return 'no';
+        if (rule.type === 'OR' && verdict === 'match') return 'match';
+        if (verdict === 'unknown') hasUnknown = true;
+      }
+      if (hasUnknown) return 'unknown';
+      return rule.type === 'AND' ? 'match' : 'no';
+    }
     case 'SRC-IP-CIDR':
     case 'SRC-PORT':
     case 'DST-PORT':
@@ -235,13 +445,14 @@ export function evaluateRule(
 
 /** IP rules with no-resolve never trigger DNS for a domain → they cannot match a domain probe. */
 export function evaluateWithOptions(
-  rule: Pick<Rule, 'type' | 'value' | 'options'>,
+  rule: { type: string; value: string; options?: string[] },
   probe: Probe,
   ruleSetVerdict?: (name: string) => MatchVerdict,
+  depth = 0,
 ): MatchVerdict {
   const noResolve = rule.options?.includes('no-resolve');
   if (probe.host && noResolve && ['IP-CIDR', 'IP-CIDR6', 'IP-ASN', 'GEOIP'].includes(rule.type)) return 'no';
-  return evaluateRule(rule, probe, ruleSetVerdict);
+  return evaluateRule(rule, probe, ruleSetVerdict, depth);
 }
 
 export type ParsedRuleSet =
@@ -257,7 +468,7 @@ export type ParsedRuleSet =
     }
   | {
       behavior: 'classical';
-      entries: Array<{ type: RuleType; value: string; options: string[] }>;
+      entries: Array<{ type: string; value: string; options: string[] }>;
     };
 
 /** Pre-parse a hosted rule-set body once so repeated probes run in O(1)/O(labels) without re-splitting text. */
@@ -299,11 +510,11 @@ export function parseRuleSetContent(content: string, behavior: string | undefine
     return { behavior: 'ipcidr', cidrs };
   }
 
-  const entries: Array<{ type: RuleType; value: string; options: string[] }> = [];
+  const entries: Array<{ type: string; value: string; options: string[] }> = [];
   for (const line of lines) {
-    const [type, value, ...rest] = line.split(',').map((p) => p.trim());
-    if (!type || value === undefined) continue;
-    entries.push({ type: type.toUpperCase() as RuleType, value, options: rest });
+    const parsed = parseNestedCondition(line);
+    if (!parsed) continue;
+    entries.push(parsed);
   }
   return { behavior: 'classical', entries };
 }

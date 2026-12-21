@@ -23,6 +23,7 @@ import { assertRuleRevision, sameRuleState } from '@/lib/services/ruleRevision';
  */
 
 import { z } from 'zod';
+import { ruleMayReferenceRuleSet } from '@/lib/engine/ruleSetReferences';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { preflightAndCommitProfileChanges } from '@/lib/services/profileConfigMutationService';
 import {
@@ -70,7 +71,7 @@ const create: OpHandler = async (ctx, raw) => {
   const input = CreatePayloadSchema.parse(raw);
   const parsedBase = await loadParsedBase(ctx.profileId);
   ensureValidAnchorAndPolicy(input, parsedBase);
-  if (input.type === 'RULE-SET') ensureValidRuleSetRef(input, await loadProviderNames());
+  if (ruleMayReferenceRuleSet(input.type)) ensureValidRuleSetRef(input, await loadProviderNames());
 
   const rank = input.rank ?? (await ctx.rules.computeNextRank(input.anchor));
   const now = nowSeconds();
@@ -110,7 +111,7 @@ const replace: OpHandler = async (ctx, raw) => {
 
   const parsedBase = await loadParsedBase(ctx.profileId);
   ensureValidAnchorAndPolicy(body, parsedBase);
-  if (body.type === 'RULE-SET') ensureValidRuleSetRef(body, await loadProviderNames());
+  if (ruleMayReferenceRuleSet(body.type)) ensureValidRuleSetRef(body, await loadProviderNames());
 
   const updated: Rule = {
     id,
@@ -155,7 +156,7 @@ const patch: OpHandler = async (ctx, raw) => {
   // P2-3 / P2-4: RulePatchSchema alone lets `value:''` (empty a DOMAIN rule) or
   // a newline through — the MERGED rule is what gets rendered, so re-check it.
   assertMergedRuleRenderable(updated);
-  if ((body.type !== undefined || body.value !== undefined) && updated.type === 'RULE-SET') {
+  if ((body.type !== undefined || body.value !== undefined) && ruleMayReferenceRuleSet(updated.type)) {
     ensureValidRuleSetRef(updated, await loadProviderNames());
   }
   await ctx.rules.upsert(updated);
@@ -199,12 +200,12 @@ const batchCreate: OpHandler = async (ctx, raw) => {
   const parsedBase = await loadParsedBase(ctx.profileId);
 
   // Pre-validate everything; refuse the whole batch if any anchor/policy is invalid.
-  const providerNames = inputs.some((r) => r.type === 'RULE-SET')
+  const providerNames = inputs.some((r) => ruleMayReferenceRuleSet(r.type))
     ? await loadProviderNames()
     : new Set<string>();
   for (const r of inputs) {
     ensureValidAnchorAndPolicy(r, parsedBase);
-    if (r.type === 'RULE-SET') ensureValidRuleSetRef(r, providerNames);
+    if (ruleMayReferenceRuleSet(r.type)) ensureValidRuleSetRef(r, providerNames);
   }
 
   // Compute starting rank per anchor once.

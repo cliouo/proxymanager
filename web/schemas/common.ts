@@ -17,6 +17,9 @@ export const RuleTypeSchema = z.enum([
   'PROCESS-NAME',
   'PROCESS-PATH',
   'NETWORK',
+  'AND',
+  'OR',
+  'NOT',
   'MATCH',
 ]);
 

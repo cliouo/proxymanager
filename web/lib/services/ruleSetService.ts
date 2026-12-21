@@ -1,3 +1,4 @@
+import { rewriteRuleSetReferenceInManagedRule } from '@/lib/engine/ruleSetReferences';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import {
   commitRuleSetChange,
@@ -47,9 +48,11 @@ function planRenameCascade(
   const now = nowSeconds();
   const out = new Map<string, Rule[]>();
   for (const { profile, rules } of affected) {
-    const renamed = rules
-      .filter((r) => r.value === oldName)
-      .map((r) => ({ ...r, value: newName, updated_at: now }));
+    const renamed: Rule[] = [];
+    for (const r of rules) {
+      const rewritten = rewriteRuleSetReferenceInManagedRule(r, oldName, newName);
+      if (rewritten.changed) renamed.push({ ...r, value: rewritten.value, updated_at: now });
+    }
     if (renamed.length > 0) out.set(profile.id, renamed);
   }
   return out;

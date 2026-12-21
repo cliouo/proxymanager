@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { parse as parseYaml } from 'yaml';
+import { FINAL_RULE_LOGIC_TYPES, parseAndValidateFinalRule } from '@/lib/engine/ruleGrammar';
 import { ipLiteralFamily } from '@/lib/net/ipLiteral';
 import { compileGoRegex } from '@/lib/proxies/filterMatch';
 import { RuleSourceSchema, RuleTypeSchema } from './common';
@@ -165,6 +166,38 @@ function validateFixedRuleDialect(
     }
     return;
   }
+  if (FINAL_RULE_LOGIC_TYPES.has(data.type)) {
+    if (options.length > 0) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['options'],
+        message: '逻辑规则不能在外层携带 options，请把 no-resolve / src 写在内部子条件里',
+      });
+      return;
+    }
+    const fixedPayload = value
+      .split(',')
+      .map((part) => part.replace(/^ +| +$/gu, ''))
+      .join(',');
+    if (fixedPayload !== value) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['value'],
+        message: '逻辑规则不能在逗号两侧带 ASCII 空格（fixed Mihomo 会静默删除）',
+      });
+      return;
+    }
+    try {
+      parseAndValidateFinalRule(ruleLine(data), false, 0);
+    } catch (error) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['value'],
+        message: describeLogicRuleError(data.type, error),
+      });
+    }
+    return;
+  }
   if (data.type !== 'DOMAIN-REGEX' && value.includes(',')) {
     ctx.addIssue({
       code: 'custom',
@@ -240,6 +273,31 @@ function validateFixedRuleDialect(
   if (data.type === 'NETWORK' && !/^(?:TCP|UDP)$/iu.test(value)) {
     ctx.addIssue({ code: 'custom', path: ['value'], message: 'NETWORK 仅允许 TCP 或 UDP' });
   }
+}
+
+function describeLogicRuleError(type: string, error: unknown): string {
+  const message = error instanceof Error ? error.message : '';
+  if (message.includes('unbalanced')) {
+    return '逻辑规则括号不匹配，请检查圆括号是否成对闭合';
+  }
+  if (message.includes('invalid arity')) {
+    return type === 'NOT'
+      ? 'NOT 逻辑规则只能包含 1 个子条件，如 ((DOMAIN-SUFFIX,cn))'
+      : '逻辑规则至少需要包含 1 个子条件，如 ((NETWORK,UDP),(DST-PORT,3478))';
+  }
+  if (message.includes('too deeply nested')) {
+    return '逻辑规则嵌套层数过多（最多 16 层）';
+  }
+  if (message.includes('forbidden type')) {
+    return '逻辑规则内不能嵌套 MATCH 或 SUB-RULE';
+  }
+  if (message.includes('type is unsupported')) {
+    return '逻辑规则内包含不支持的子规则类型';
+  }
+  if (message.includes('not portable')) {
+    return '逻辑规则内包含不可移植的子规则';
+  }
+  return '逻辑规则表达式格式或子条件不合法，示例：((NETWORK,UDP),(DST-PORT,3478))';
 }
 
 function isValidRuleIpPrefix(value: string): boolean {

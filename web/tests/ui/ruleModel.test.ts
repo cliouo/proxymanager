@@ -5,8 +5,10 @@ import {
   domainEntryMatches,
   evaluateRuleSetContent,
   evaluateWithOptions,
+  extractPastedRuleLines,
   ipv4InCidr,
   parseProbe,
+  ruleSetRefsOfRule,
   ruleText,
   sectionize,
 } from '@/ui/features/rules/rule-model';
@@ -51,8 +53,68 @@ describe('detectRule — smart composer input', () => {
 
   it('falls back to DOMAIN-KEYWORD for single words and accepts full rule lines', () => {
     expect(detectRule('gemini')).toEqual({ type: 'DOMAIN-KEYWORD', value: 'gemini' });
-    expect(detectRule('DOMAIN,api.example.com,DIRECT')).toEqual({ type: 'DOMAIN', value: 'api.example.com' });
+    expect(detectRule('DOMAIN,api.example.com,DIRECT')).toEqual({
+      type: 'DOMAIN',
+      value: 'api.example.com',
+      policy: 'DIRECT',
+    });
     expect(detectRule('   ')).toBeNull();
+    expect(detectRule('rules:')).toBeNull();
+    expect(detectRule('# comment')).toBeNull();
+  });
+
+  it('parses YAML list entries, AND/OR/NOT logic rules, inline policies, and rule options', () => {
+    expect(detectRule('- AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT')).toEqual({
+      type: 'AND',
+      value: '((NETWORK,UDP),(DST-PORT,3478))',
+      policy: 'DIRECT',
+    });
+    expect(detectRule('  - AND,((NETWORK,UDP),(SRC-PORT,41641)),DIRECT')).toEqual({
+      type: 'AND',
+      value: '((NETWORK,UDP),(SRC-PORT,41641))',
+      policy: 'DIRECT',
+    });
+    expect(detectRule('  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve')).toEqual({
+      type: 'IP-CIDR',
+      value: '100.64.0.0/10',
+      policy: 'DIRECT',
+      options: ['no-resolve'],
+    });
+    expect(detectRule('IP-CIDR,100.64.0.0/10,no-resolve')).toEqual({
+      type: 'IP-CIDR',
+      value: '100.64.0.0/10',
+      options: ['no-resolve'],
+    });
+    expect(detectRule('GEOIP,CN,DIRECT,no-resolve,src')).toEqual({
+      type: 'GEOIP',
+      value: 'CN',
+      policy: 'DIRECT',
+      options: ['no-resolve', 'src'],
+    });
+    expect(detectRule('OR,((DST-PORT,80),(DST-PORT,443))')).toEqual({
+      type: 'OR',
+      value: '((DST-PORT,80),(DST-PORT,443))',
+    });
+    expect(detectRule('DOMAIN-REGEX,^a{1,3}\\.example\\.com$,DIRECT')).toEqual({
+      type: 'DOMAIN-REGEX',
+      value: '^a{1,3}\\.example\\.com$',
+      policy: 'DIRECT',
+    });
+    expect(
+      extractPastedRuleLines(
+        [
+          'rules:',
+          '  # Tailscale STUN & direct',
+          '  - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT',
+          '  - AND,((NETWORK,UDP),(SRC-PORT,41641)),DIRECT',
+          '  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+        ].join('\n'),
+      ),
+    ).toEqual([
+      '- AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT',
+      '- AND,((NETWORK,UDP),(SRC-PORT,41641)),DIRECT',
+      '- IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+    ]);
   });
 });
 
@@ -89,6 +151,42 @@ describe('route tester matching', () => {
     expect(evaluateWithOptions(rule({ type: 'IP-CIDR', value: '10.0.0.0/8', policy: 'D' }), ip)).toBe('match');
     expect(evaluateWithOptions(rule({ type: 'IP-CIDR', value: '192.168.0.0/16', policy: 'D' }), ip)).toBe('no');
     expect(evaluateWithOptions(rule({ type: 'DOMAIN-SUFFIX', value: 'openai.com', policy: 'AI' }), ip)).toBe('no');
+  });
+
+  it('evaluates AND/OR/NOT logic rules with short-circuit semantics and collects nested rule-sets', () => {
+    expect(
+      evaluateWithOptions(
+        rule({ type: 'AND', value: '((NETWORK,UDP),(DST-PORT,3478))', policy: 'DIRECT' }),
+        host,
+      ),
+    ).toBe('unknown');
+    expect(
+      evaluateWithOptions(
+        rule({ type: 'AND', value: '((IP-CIDR,100.64.0.0/10,no-resolve),(DST-PORT,443))', policy: 'DIRECT' }),
+        host,
+      ),
+    ).toBe('no');
+    expect(
+      evaluateWithOptions(
+        rule({ type: 'OR', value: '((DOMAIN-SUFFIX,openai.com),(DST-PORT,443))', policy: 'AI' }),
+        host,
+      ),
+    ).toBe('match');
+    expect(
+      evaluateWithOptions(
+        rule({ type: 'NOT', value: '((DOMAIN-SUFFIX,openai.com))', policy: 'DIRECT' }),
+        host,
+      ),
+    ).toBe('no');
+    expect(
+      ruleSetRefsOfRule(
+        rule({
+          type: 'AND',
+          value: '((RULE-SET,cn_domain),(OR,((RULE-SET,ads),(NETWORK,TCP))))',
+          policy: 'DIRECT',
+        }),
+      ),
+    ).toEqual(['cn_domain', 'ads']);
   });
 
   it('checks IPv4 CIDR containment including edge prefixes', () => {
