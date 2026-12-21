@@ -3,6 +3,7 @@ import type { BaseOrphan, BaseValidationResult } from '@/schemas/base';
 import { BaseParseError, type ParsedBase, parseBase } from '@/lib/engine/parser';
 import { validateBase } from '@/lib/engine/validator';
 import { referencedProviderNamesInBaseYaml } from '@/lib/engine/renderer';
+import { managedRuleSetReferences } from '@/lib/engine/ruleSetReferences';
 import { listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { listRules } from '@/lib/repos/rulesRepo';
 import { listRuleSets } from '@/lib/repos/ruleSetsRepo';
@@ -120,8 +121,9 @@ export async function parseAndValidate(
   // mihomo rejects with `not found rule-set`. Block the save with a clear reason.
   const referencedSets = new Set<string>();
   for (const r of rules) {
-    if (r.enabled !== false && r.type === 'RULE-SET' && r.value && providerNames.has(r.value)) {
-      referencedSets.add(r.value);
+    if (r.enabled === false) continue;
+    for (const name of managedRuleSetReferences(r)) {
+      if (providerNames.has(name)) referencedSets.add(name);
     }
   }
   for (const name of referencedProviderNamesInBaseYaml(content)) {

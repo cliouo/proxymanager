@@ -18,6 +18,7 @@ const ruleCreateMock = vi.fn().mockResolvedValue({
   rank: 20,
   enabled: true,
 });
+const ruleBatchMock = vi.fn().mockResolvedValue([{ status: 201 }, { status: 201 }, { status: 201 }]);
 const rulePatchMock = vi.fn().mockResolvedValue({});
 const groupCreateMock = vi.fn().mockResolvedValue({
   id: 'g2',
@@ -88,7 +89,7 @@ vi.mock('@/ui/features/rules/use-rule-book', () => ({
     remove: vi.fn().mockResolvedValue({}),
     move: vi.fn().mockResolvedValue({}),
     normalize: vi.fn().mockResolvedValue({}),
-    batch: vi.fn().mockResolvedValue([]),
+    batch: (...args: unknown[]) => ruleBatchMock(...args),
   },
   afterRuleWrite: vi.fn(),
   fetchRuleBook: vi.fn(),
@@ -150,6 +151,7 @@ const agent = createAgent({ allow: createAppAllow() });
 afterEach(() => {
   clearAgentConfirms();
   ruleCreateMock.mockClear();
+  ruleBatchMock.mockClear();
   rulePatchMock.mockClear();
   groupCreateMock.mockClear();
   groupPatchMock.mockClear();
@@ -187,6 +189,65 @@ describe('Phase 5 Batch 3 Rules & Proxy Groups agent-readiness', () => {
     const added = await addPromise;
     expect(added.ok, added.error?.message).toBe(true);
     expect(ruleCreateMock).toHaveBeenCalledTimes(1);
+  });
+
+  test('RulesPage pastes YAML rules block with AND logic rules and IP-CIDR no-resolve preserving inline DIRECT policy', async () => {
+    const user = userEvent.setup();
+    render(
+      <>
+        <RulesPage />
+        <FeedbackHost />
+        <AppToaster />
+      </>,
+    );
+
+    const input = screen.getByLabelText('规则内容');
+    await user.click(input);
+    await user.paste(
+      [
+        'rules:',
+        '  - AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT',
+        '  - AND,((NETWORK,UDP),(SRC-PORT,41641)),DIRECT',
+        '  - IP-CIDR,100.64.0.0/10,DIRECT,no-resolve',
+      ].join('\n'),
+    );
+
+    expect(await screen.findByText('批量添加规则')).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: '添加 3 条' }));
+
+    expect(ruleBatchMock).toHaveBeenCalledWith('p1', [
+      {
+        op: 'create',
+        rule: {
+          anchor: 'manual',
+          type: 'AND',
+          value: '((NETWORK,UDP),(DST-PORT,3478))',
+          policy: 'DIRECT',
+          source: 'manual',
+        },
+      },
+      {
+        op: 'create',
+        rule: {
+          anchor: 'manual',
+          type: 'AND',
+          value: '((NETWORK,UDP),(SRC-PORT,41641))',
+          policy: 'DIRECT',
+          source: 'manual',
+        },
+      },
+      {
+        op: 'create',
+        rule: {
+          anchor: 'manual',
+          type: 'IP-CIDR',
+          value: '100.64.0.0/10',
+          policy: 'DIRECT',
+          options: ['no-resolve'],
+          source: 'manual',
+        },
+      },
+    ]);
   });
 
   test('GroupsWorkspace exposes groups DataView, creates group with confirm, and opens advanced collapsible', async () => {

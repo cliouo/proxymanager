@@ -66,15 +66,27 @@ interface Classified {
 
 /* ─── rule expression parsing ───────────────────────────────────────── */
 
+const COMMA_PAYLOAD_TYPES = new Set(['AND', 'OR', 'NOT', 'DOMAIN-REGEX']);
+
 function parseExpr(expr: string): { ok: true; value: ParsedExpr } | { ok: false; error: string } {
   const parts = expr.split(',').map((s) => s.trim());
-  if (parts[0] === 'MATCH') {
+  const type = parts[0]?.toUpperCase() ?? '';
+  if (type === 'MATCH') {
     if (parts.length < 2 || !parts[1]) return { ok: false, error: 'MATCH 缺少策略' };
     return { ok: true, value: { type: 'MATCH', value: '', policy: parts[1], options: [] } };
   }
   if (parts.length < 3) return { ok: false, error: `规则段数不足（${expr}）` };
-  const [type, value, policy, ...options] = parts;
   if (!RuleTypeSchema.safeParse(type).success) return { ok: false, error: `未知规则类型 "${type}"` };
+  let value: string;
+  let policy: string;
+  let options: string[];
+  if (COMMA_PAYLOAD_TYPES.has(type)) {
+    policy = parts[parts.length - 1];
+    value = parts.slice(1, -1).join(',');
+    options = [];
+  } else {
+    [, value, policy, ...options] = parts;
+  }
   if (!value) return { ok: false, error: `规则缺少 value（${expr}）` };
   if (!policy) return { ok: false, error: `规则缺少 policy（${expr}）` };
   return { ok: true, value: { type: type as Rule['type'], value, policy, options } };

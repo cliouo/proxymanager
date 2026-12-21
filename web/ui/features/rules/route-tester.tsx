@@ -14,6 +14,7 @@ import {
   evaluateWithOptions,
   parseProbe,
   parseRuleSetContent,
+  ruleSetRefsOfRule,
   ruleText,
   type MatchVerdict,
   type ParsedRuleSet,
@@ -66,6 +67,10 @@ function unknownReason(rule: Rule, probe: Probe, set?: RuleSetListItem, state?: 
       return '取决于域名解析出的 IP';
     case 'DOMAIN-REGEX':
       return '这个正则无法在浏览器中执行';
+    case 'AND':
+    case 'OR':
+    case 'NOT':
+      return '逻辑组合包含端口、协议等客户端运行期条件';
     default:
       return '取决于发起连接的进程、端口或协议';
   }
@@ -94,10 +99,11 @@ export function RouteTester({
     if (!probe) return;
     const neededByName = new Map<string, RuleSetListItem>();
     for (const rule of ordered) {
-      if (rule.type !== 'RULE-SET') continue;
-      const set = setByName.get(rule.value);
-      if (!set || (set.source ?? 'local') !== 'local' || sets[set.name] || neededByName.has(set.name)) continue;
-      neededByName.set(set.name, set);
+      for (const refName of ruleSetRefsOfRule(rule)) {
+        const set = setByName.get(refName);
+        if (!set || (set.source ?? 'local') !== 'local' || sets[set.name] || neededByName.has(set.name)) continue;
+        neededByName.set(set.name, set);
+      }
     }
     if (neededByName.size === 0) return;
     const needed = [...neededByName.values()];
@@ -126,9 +132,13 @@ export function RouteTester({
       if (match) return;
       const set = rule.type === 'RULE-SET' ? setByName.get(rule.value) : undefined;
       const state = set ? sets[set.name] : undefined;
-      const verdict = evaluateWithOptions(rule, probe, () => {
-        if (!set || (set.source ?? 'local') === 'remote' || !state || state.status !== 'ready') return 'unknown';
-        return evaluateParsedRuleSet(state.parsed, probe);
+      const verdict = evaluateWithOptions(rule, probe, (name) => {
+        const targetSet = setByName.get(name);
+        const targetState = targetSet ? sets[targetSet.name] : undefined;
+        if (!targetSet || (targetSet.source ?? 'local') === 'remote' || !targetState || targetState.status !== 'ready') {
+          return 'unknown';
+        }
+        return evaluateParsedRuleSet(targetState.parsed, probe);
       });
       const step: Step = {
         rule,

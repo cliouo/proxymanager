@@ -1,6 +1,7 @@
 import type { BaseOrphan, BaseValidationResult } from '@/schemas/base';
 import type { Rule } from '@/schemas/rule';
 import { mergePolicyUniverse, type ParsedBase } from './parser';
+import { managedRuleSetReferences } from './ruleSetReferences';
 
 export function validateBase(
   parsed: ParsedBase,
@@ -33,11 +34,18 @@ export function validateBase(
         reason: `policy "${rule.policy}" 不存在——既不是策略组，也不是 base.yaml 里的节点/内建策略`,
       });
     }
-    if (providerNames && rule.type === 'RULE-SET' && rule.value && !providerNames.has(rule.value)) {
-      orphans.push({
-        rule_id: rule.id,
-        reason: `RULE-SET 引用的规则集 "${rule.value}" 不在规则集库中`,
-      });
+    if (providerNames) {
+      for (const name of managedRuleSetReferences(rule)) {
+        if (!providerNames.has(name)) {
+          orphans.push({
+            rule_id: rule.id,
+            reason:
+              rule.type === 'RULE-SET'
+                ? `RULE-SET 引用的规则集 "${name}" 不在规则集库中`
+                : `${rule.type} 规则引用的规则集 "${name}" 不在规则集库中`,
+          });
+        }
+      }
     }
   }
 

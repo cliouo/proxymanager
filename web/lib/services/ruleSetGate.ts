@@ -18,6 +18,7 @@
 
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { referencedProviderNamesInBaseYaml } from '@/lib/engine/renderer';
+import { managedRuleSetReferences } from '@/lib/engine/ruleSetReferences';
 import { getBase } from '@/lib/repos/baseRepo';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { listProfiles } from '@/lib/repos/profilesRepo';
@@ -63,7 +64,9 @@ export async function findReferencingProfiles(
 
   const out: ReferencingProfile[] = [];
   profiles.forEach((profile, i) => {
-    const rules = ruleLists[i].filter((r) => r.type === 'RULE-SET' && wanted.has(r.value));
+    const rules = ruleLists[i].filter((r) =>
+      managedRuleSetReferences(r).some((name) => wanted.has(name)),
+    );
     const baseRefs = referencedProviderNamesInBaseYaml(bases[i]?.content ?? '');
     const baseReferences = [...wanted].some((name) => baseRefs.has(name));
     if (rules.length > 0 || baseReferences) {

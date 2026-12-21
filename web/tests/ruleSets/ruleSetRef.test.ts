@@ -24,4 +24,25 @@ describe('ensureValidRuleSetRef', () => {
   it('rejects a RULE-SET rule with an empty value', () => {
     expect(() => ensureValidRuleSetRef({ type: 'RULE-SET', value: '' }, names)).toThrow();
   });
+
+  it('validates RULE-SET references nested inside AND/OR/NOT rules', () => {
+    expect(() =>
+      ensureValidRuleSetRef(
+        { type: 'AND', value: '((RULE-SET,cn_domain),(NETWORK,TCP))' },
+        names,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      ensureValidRuleSetRef(
+        { type: 'AND', value: '((NETWORK,UDP),(DST-PORT,3478))' },
+        names,
+      ),
+    ).not.toThrow();
+    expect(() =>
+      ensureValidRuleSetRef(
+        { type: 'OR', value: '((RULE-SET,ghost),(DST-PORT,443))' },
+        names,
+      ),
+    ).toThrow(/不存在/);
+  });
 });

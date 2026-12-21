@@ -130,4 +130,23 @@ describe('validateBase', () => {
     );
     expect(result.valid).toBe(true);
   });
+
+  it('flags a RULE-SET nested inside AND/OR/NOT when missing from the library', () => {
+    const result = validateBase(
+      PARSED,
+      [
+        makeRule({
+          id: 'r-logic',
+          type: 'AND',
+          value: '((RULE-SET,ghost),(NETWORK,UDP))',
+          policy: '香港',
+        }),
+      ],
+      new Set(['cn_domain']),
+    );
+    expect(result.valid).toBe(false);
+    expect(result.orphans).toEqual([
+      { rule_id: 'r-logic', reason: 'AND 规则引用的规则集 "ghost" 不在规则集库中' },
+    ]);
+  });
 });

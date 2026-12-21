@@ -1,3 +1,4 @@
+import { managedRuleSetReferences } from '@/lib/engine/ruleSetReferences';
 import type { Rule } from '@/schemas/rule';
 import type { RuleSummary } from '@/lib/services/ruleSummaryTypes';
 export function summarizeRules(rules: Rule[]): RuleSummary {
@@ -12,7 +13,9 @@ export function summarizeRules(rules: Rule[]): RuleSummary {
     anchor.total++;
     if (enabled) anchor.active++;
     policies[r.policy] = (policies[r.policy] ?? 0) + 1;
-    if (r.type === 'RULE-SET') ruleSets[r.value] = (ruleSets[r.value] ?? 0) + 1;
+    for (const name of managedRuleSetReferences(r)) {
+      ruleSets[name] = (ruleSets[name] ?? 0) + 1;
+    }
   }
   return {
     total: rules.length,

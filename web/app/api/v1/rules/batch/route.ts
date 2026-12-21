@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { ruleMayReferenceRuleSet } from '@/lib/engine/ruleSetReferences';
 import { withProblemDetails } from '@/lib/http/handler';
 import { ProblemDetailsError } from '@/lib/http/problem';
 import { resolveScopeProfile } from '@/lib/profileScope';
@@ -37,8 +38,8 @@ export const POST = withProblemDetails(async (request: Request) => {
   // Load the rule-set library names once, only if any op could reference one.
   const needsProviderNames = ops.some(
     (op) =>
-      (op.op === 'create' && op.rule.type === 'RULE-SET') ||
-      (op.op === 'update' && (op.patch.type === 'RULE-SET' || op.patch.value !== undefined)),
+      (op.op === 'create' && ruleMayReferenceRuleSet(op.rule.type)) ||
+      (op.op === 'update' && (ruleMayReferenceRuleSet(op.patch.type) || op.patch.value !== undefined)),
   );
   const providerNames = needsProviderNames ? await loadProviderNames() : new Set<string>();
 
@@ -75,7 +76,7 @@ export const POST = withProblemDetails(async (request: Request) => {
         // P0-3: batch must enforce the same RULE-SET reference check as the
         // single-rule path — else `{type:'RULE-SET',value:'不存在'}` lands as a
         // dangling reference mihomo rejects at load.
-        if (op.rule.type === 'RULE-SET') ensureValidRuleSetRef(op.rule, providerNames);
+        if (ruleMayReferenceRuleSet(op.rule.type)) ensureValidRuleSetRef(op.rule, providerNames);
         const rank = op.rule.rank ?? (await nextRankFor(op.rule.anchor));
         const now = nowSeconds();
         const rule: Rule = {
@@ -119,7 +120,7 @@ export const POST = withProblemDetails(async (request: Request) => {
         // the intentionally-unloaded (empty) provider-name set.
         if (
           (op.patch.type !== undefined || op.patch.value !== undefined) &&
-          merged.type === 'RULE-SET'
+          ruleMayReferenceRuleSet(merged.type)
         ) {
           ensureValidRuleSetRef(merged, providerNames);
         }

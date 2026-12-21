@@ -85,6 +85,97 @@ describe('RuleCreateSchema value/MATCH validation', () => {
       expect(RuleCreateSchema.safeParse(candidate).success).toBe(false);
     }
   });
+
+  it('accepts AND, OR, NOT logic rules with valid nested predicates', () => {
+    for (const candidate of [
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((NETWORK,UDP),(DST-PORT,3478))',
+        policy: 'DIRECT',
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((NETWORK,UDP),(SRC-PORT,41641))',
+        policy: 'DIRECT',
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((IP-CIDR,100.64.0.0/10,no-resolve),(DST-PORT,443))',
+        policy: 'DIRECT',
+      },
+      {
+        ...baseCreate,
+        type: 'OR' as const,
+        value: '((DST-PORT,80),(DST-PORT,443))',
+        policy: 'DIRECT',
+      },
+      {
+        ...baseCreate,
+        type: 'NOT' as const,
+        value: '((DOMAIN-SUFFIX,cn))',
+        policy: '香港',
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((RULE-SET,cn_domain),(NOT,((DST-PORT,53))))',
+        policy: 'DIRECT',
+      },
+    ]) {
+      expect(RuleCreateSchema.safeParse(candidate).success).toBe(true);
+    }
+  });
+
+  it('rejects malformed, unbalanced, option-bearing, or unsafe logic rules', () => {
+    for (const candidate of [
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((NETWORK,UDP),(DST-PORT,3478))',
+        options: ['no-resolve'],
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((NETWORK, UDP),(DST-PORT,3478))',
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((NETWORK,UDP),(DST-PORT,3478)',
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '()',
+      },
+      {
+        ...baseCreate,
+        type: 'NOT' as const,
+        value: '((NETWORK,UDP),(DST-PORT,3478))',
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((NETWORK,QUIC),(DST-PORT,3478))',
+      },
+      {
+        ...baseCreate,
+        type: 'AND' as const,
+        value: '((MATCH,DIRECT),(DST-PORT,3478))',
+      },
+      {
+        ...baseCreate,
+        type: 'OR' as const,
+        value: '((UID,1000))',
+      },
+    ]) {
+      expect(RuleCreateSchema.safeParse(candidate).success).toBe(false);
+    }
+  });
 });
 
 describe('RuleReplaceSchema', () => {

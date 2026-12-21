@@ -7,7 +7,7 @@ import type { Rule, RuleSetListItem, RuleType } from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
 import { Badge, Button, Checkbox, Combobox, Dialog, notify, Select, Tooltip, type ComboOption } from '@/ui/primitives';
 import { BUILTIN_LABEL, isBuiltinPolicy, LineDot, PolicyChip, useLineColors } from '@/ui/viz/lines';
-import { detectRule, RULE_TYPE_ORDER, RULE_TYPES, type Detected } from './rule-model';
+import { detectRule, extractPastedRuleLines, RULE_TYPE_ORDER, RULE_TYPES, type Detected } from './rule-model';
 import { afterRuleWrite, ruleApi, type RuleDraft } from './use-rule-book';
 
 const LAST_POLICY = 'pm.rules.last-policy';
@@ -55,15 +55,23 @@ export const RuleComposer = forwardRef<
   const [batchLines, setBatchLines] = useState<string[] | null>(null);
   const policyOptions = usePolicyOptions(policies);
 
+  const handleValueChange = (next: string) => {
+    setValue(next);
+    if (typeChoice === 'auto') {
+      const parsed = detectRule(next);
+      if (parsed?.policy && policies?.includes(parsed.policy)) setPolicy(parsed.policy);
+      if (parsed?.options?.includes('no-resolve')) setNoResolve(true);
+    }
+  };
+
   useImperativeHandle(ref, () => ({
     focus: () => inputRef.current?.focus(),
     prefill: (next: string) => {
-      setValue(next);
+      handleValueChange(next);
       inputRef.current?.focus();
     },
   }));
 
-  // Defaults: remembered policy/anchor, else the first managed group and the middle anchor.
   useEffect(() => {
     if (!policies?.length || policy) return;
     const remembered = typeof window !== 'undefined' ? window.localStorage.getItem(LAST_POLICY) : null;
@@ -92,12 +100,15 @@ export const RuleComposer = forwardRef<
   const submit = async () => {
     if (!canSubmit || !type) return;
     setBusy(true);
+    const options = meta?.options
+      ? [...(noResolve ? ['no-resolve'] : []), ...(detected?.options?.includes('src') ? ['src'] : [])]
+      : [];
     const draft: RuleDraft = {
       anchor,
       type,
       value: type === 'MATCH' ? '' : (detected?.value ?? ''),
       policy,
-      ...(meta?.options && noResolve ? { options: ['no-resolve'] } : {}),
+      ...(options.length > 0 ? { options } : {}),
     };
     try {
       const created = await ruleApi.create(profileId, draft);
@@ -106,6 +117,7 @@ export const RuleComposer = forwardRef<
       notify.success('已添加规则', `${draft.type} ${draft.value} → ${draft.policy}`);
       setValue('');
       setTypeChoice('auto');
+      setNoResolve(false);
       afterRuleWrite(profileId);
       onCreated?.(created);
       inputRef.current?.focus();
@@ -159,13 +171,16 @@ export const RuleComposer = forwardRef<
               ref={inputRef}
               value={type === 'MATCH' && typeChoice === 'MATCH' ? '' : value}
               disabled={typeChoice === 'MATCH'}
-              onValueChange={setValue}
+              onValueChange={handleValueChange}
               onPaste={(event) => {
                 const text = event.clipboardData.getData('text');
-                const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+                const lines = extractPastedRuleLines(text);
                 if (lines.length > 1) {
                   event.preventDefault();
                   setBatchLines(lines);
+                } else if (lines.length === 1 && /[\r\n]/.test(text)) {
+                  event.preventDefault();
+                  handleValueChange(lines[0]);
                 }
               }}
               onKeyDown={(event) => {
@@ -174,7 +189,13 @@ export const RuleComposer = forwardRef<
                   void submit();
                 }
               }}
-              placeholder={typeChoice === 'MATCH' ? '兜底规则不需要填写内容' : '粘贴域名、网址、IP 段，或输入关键字…'}
+              placeholder={
+                typeChoice === 'MATCH'
+                  ? '兜底规则不需要填写内容'
+                  : typeChoice !== 'auto'
+                    ? RULE_TYPES[typeChoice].placeholder
+                    : '粘贴域名、IP 段、完整规则或 YAML rules 片段…'
+              }
               aria-label="规则内容"
               className="h-8 w-full rounded-md bg-transparent px-2 font-mono text-[13px] text-ink outline-none placeholder:font-sans placeholder:text-ink-4"
             />
@@ -227,6 +248,9 @@ export const RuleComposer = forwardRef<
               {detected?.value && detected.value !== value.trim() && (
                 <span className="font-mono text-[12px] text-ink">{detected.value}</span>
               )}
+              {detected?.options?.includes('src') && (
+                <span className="rounded border border-line px-1 font-mono text-[10px] text-ink-2">src</span>
+              )}
             </span>
             <span className="text-ink-4">·</span>
             <span>{meta.hint}</span>
@@ -251,8 +275,9 @@ export const RuleComposer = forwardRef<
             <span>
               输入后回车即可添加
               <span className="hidden sm:inline">
-                ；一次粘贴多行会进入批量添加。示例：<span className="font-mono text-ink-2">openai.com</span>、
-                <span className="font-mono text-ink-2">10.0.0.0/8</span>、<span className="font-mono text-ink-2">geosite:cn</span>
+                ；直接粘贴多行 YAML 规则会进入批量添加。示例：<span className="font-mono text-ink-2">openai.com</span>、
+                <span className="font-mono text-ink-2">IP-CIDR,100.64.0.0/10,DIRECT,no-resolve</span>、
+                <span className="font-mono text-ink-2">AND,((NETWORK,UDP),(DST-PORT,3478)),DIRECT</span>
               </span>
             </span>
           </span>
@@ -263,6 +288,7 @@ export const RuleComposer = forwardRef<
         onClose={() => setBatchLines(null)}
         profileId={profileId}
         anchors={anchors}
+        policies={policies}
         defaultAnchor={anchor}
         defaultPolicy={policy}
         policyOptions={policyOptions}
@@ -276,6 +302,7 @@ function BatchAddDialog({
   onClose,
   profileId,
   anchors,
+  policies,
   defaultAnchor,
   defaultPolicy,
   policyOptions,
@@ -284,25 +311,37 @@ function BatchAddDialog({
   onClose: () => void;
   profileId: string;
   anchors: string[];
+  policies: string[] | undefined;
   defaultAnchor: string;
   defaultPolicy: string;
   policyOptions: ComboOption[];
 }) {
   const [policy, setPolicy] = useState(defaultPolicy);
   const [anchor, setAnchor] = useState(defaultAnchor);
+  const [preserveInlinePolicy, setPreserveInlinePolicy] = useState(true);
   const [busy, setBusy] = useState(false);
+
   useEffect(() => {
     if (lines) {
       setPolicy(defaultPolicy);
       setAnchor(defaultAnchor);
+      setPreserveInlinePolicy(true);
     }
   }, [lines, defaultPolicy, defaultAnchor]);
+
+  const validPolicySet = useMemo(() => new Set(policies ?? []), [policies]);
   const parsed = useMemo(
     () =>
-      (lines ?? []).map((line) => ({ line, detected: detectRule(line) })).filter((item) => item.detected?.type !== 'MATCH'),
+      (lines ?? [])
+        .map((line) => ({ line, detected: detectRule(line) }))
+        .filter((item) => item.detected?.type !== 'MATCH'),
     [lines],
   );
   const valid = parsed.filter((p) => p.detected);
+  const hasInlinePolicy = valid.some((p) => Boolean(p.detected?.policy && validPolicySet.has(p.detected.policy)));
+
+  const effectivePolicyOf = (detected: Detected): string =>
+    preserveInlinePolicy && detected.policy && validPolicySet.has(detected.policy) ? detected.policy : policy;
 
   const submit = async () => {
     setBusy(true);
@@ -311,7 +350,14 @@ function BatchAddDialog({
         profileId,
         valid.map(({ detected }) => ({
           op: 'create' as const,
-          rule: { anchor, type: detected!.type, value: detected!.value, policy, source: 'manual' as const },
+          rule: {
+            anchor,
+            type: detected!.type,
+            value: detected!.value,
+            policy: effectivePolicyOf(detected!),
+            ...(detected!.options?.length ? { options: detected!.options } : {}),
+            source: 'manual' as const,
+          },
         })),
       );
       const failed = results.filter((r) => r.status >= 400);
@@ -335,7 +381,11 @@ function BatchAddDialog({
       onOpenChange={(open) => !open && onClose()}
       size="lg"
       title="批量添加规则"
-      description={`识别出 ${valid.length} 条规则，它们会全部指向同一个策略组。`}
+      description={
+        hasInlinePolicy
+          ? `识别出 ${valid.length} 条规则，默认保留每行自带的合法去向与选项。`
+          : `识别出 ${valid.length} 条规则，它们会全部指向同一个策略组。`
+      }
       footer={
         <>
           <Button variant="ghost" onClick={onClose}>
@@ -354,7 +404,7 @@ function BatchAddDialog({
       }
     >
       <div className="mb-3 flex flex-wrap items-center gap-2 text-sm text-ink-2">
-        全部指向
+        {hasInlinePolicy && preserveInlinePolicy ? '未指定去向时指向' : '全部指向'}
         <Combobox
           aria-label="批量规则去向"
           value={policy}
@@ -367,18 +417,54 @@ function BatchAddDialog({
         <div className="w-[120px]">
           <Select label="批量插入锚点" value={anchor} onValueChange={setAnchor} mono options={anchors.map((a) => ({ value: a, label: a }))} />
         </div>
+        {hasInlinePolicy && (
+          <Checkbox
+            className="ml-auto text-xs text-ink-2"
+            checked={preserveInlinePolicy}
+            onCheckedChange={setPreserveInlinePolicy}
+            label="保留每行自带去向"
+          />
+        )}
       </div>
       <div className="max-h-[340px] overflow-y-auto rounded-lg border border-line">
         <table className="w-full text-left text-xs">
           <tbody className="divide-y divide-line">
-            {parsed.map(({ line, detected }, index) => (
-              <tr key={`${line}-${index}`} className={cn(!detected && 'text-ink-4')}>
-                <td className="w-10 px-3 py-2 tnum text-ink-4">{index + 1}</td>
-                <td className="px-2 py-2 font-mono text-ink-2">{line}</td>
-                <td className="px-2 py-2">{detected ? <Badge mono>{detected.type}</Badge> : <span>无法识别</span>}</td>
-                <td className="px-3 py-2 font-mono text-ink">{detected?.value}</td>
-              </tr>
-            ))}
+            {parsed.map(({ line, detected }, index) => {
+              const targetPolicy = detected ? effectivePolicyOf(detected) : null;
+              const unknownInlinePolicy =
+                detected?.policy && !validPolicySet.has(detected.policy) ? detected.policy : null;
+              return (
+                <tr key={`${line}-${index}`} className={cn(!detected && 'text-ink-4')}>
+                  <td className="w-8 px-3 py-2 tnum text-ink-4">{index + 1}</td>
+                  <td className="px-2 py-2 whitespace-nowrap">
+                    {detected ? <Badge mono>{detected.type}</Badge> : <span>无法识别</span>}
+                  </td>
+                  <td className="px-2 py-2 font-mono text-ink">
+                    <span className="break-all">{detected ? detected.value : line}</span>
+                    {detected?.options?.map((opt) => (
+                      <span
+                        key={opt}
+                        className="ml-1.5 inline-block rounded border border-line px-1 font-mono text-[10px] text-ink-3"
+                      >
+                        {opt}
+                      </span>
+                    ))}
+                  </td>
+                  <td className="px-3 py-2 text-right whitespace-nowrap">
+                    {targetPolicy && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <PolicyChip policy={targetPolicy} size="sm" />
+                        {unknownInlinePolicy && (
+                          <Tooltip content={`原去向「${unknownInlinePolicy}」不在当前配置中，将改为「${targetPolicy}」`}>
+                            <span className="text-[11px] text-warn">替换原去向</span>
+                          </Tooltip>
+                        )}
+                      </span>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
           </tbody>
         </table>
       </div>

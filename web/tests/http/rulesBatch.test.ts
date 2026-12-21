@@ -122,4 +122,108 @@ describe('POST /api/v1/rules/batch', () => {
     expect(mocks.loadProviderNames).toHaveBeenCalledOnce();
     expect(mocks.preflightAndCommitProfileChanges).not.toHaveBeenCalled();
   });
+
+  it('creates AND logic rules and IP-CIDR with no-resolve in one batch', async () => {
+    mocks.listRules.mockResolvedValue([]);
+
+    const response = await POST(
+      new Request('https://pm.test/api/v1/rules/batch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ops: [
+            {
+              op: 'create',
+              rule: {
+                anchor: 'manual',
+                type: 'AND',
+                value: '((NETWORK,UDP),(DST-PORT,3478))',
+                policy: 'DIRECT',
+                source: 'manual',
+              },
+            },
+            {
+              op: 'create',
+              rule: {
+                anchor: 'manual',
+                type: 'AND',
+                value: '((NETWORK,UDP),(SRC-PORT,41641))',
+                policy: 'DIRECT',
+                source: 'manual',
+              },
+            },
+            {
+              op: 'create',
+              rule: {
+                anchor: 'manual',
+                type: 'IP-CIDR',
+                value: '100.64.0.0/10',
+                policy: 'DIRECT',
+                options: ['no-resolve'],
+                source: 'manual',
+              },
+            },
+          ],
+        }),
+      }),
+    );
+
+    expect(response.status).toBe(200);
+    expect(mocks.preflightAndCommitProfileChanges).toHaveBeenCalledWith(
+      PROFILE_ID,
+      {
+        ruleWrites: [
+          expect.objectContaining({
+            type: 'AND',
+            value: '((NETWORK,UDP),(DST-PORT,3478))',
+            policy: 'DIRECT',
+          }),
+          expect.objectContaining({
+            type: 'AND',
+            value: '((NETWORK,UDP),(SRC-PORT,41641))',
+            policy: 'DIRECT',
+          }),
+          expect.objectContaining({
+            type: 'IP-CIDR',
+            value: '100.64.0.0/10',
+            policy: 'DIRECT',
+            options: ['no-resolve'],
+          }),
+        ],
+        ruleDeletes: [],
+      },
+      7,
+    );
+  });
+
+  it('rejects a batch-created logic rule that nests an unknown RULE-SET', async () => {
+    mocks.listRules.mockResolvedValue([]);
+
+    const response = await POST(
+      new Request('https://pm.test/api/v1/rules/batch', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          ops: [
+            {
+              op: 'create',
+              rule: {
+                anchor: 'manual',
+                type: 'AND',
+                value: '((RULE-SET,missing_set),(NETWORK,TCP))',
+                policy: 'DIRECT',
+                source: 'manual',
+              },
+            },
+          ],
+        }),
+      }),
+    );
+    const body = (await response.json()) as { results: Array<{ status: number }> };
+
+    expect(response.status).toBe(207);
+    expect(body.results).toEqual([expect.objectContaining({ status: 422 })]);
+    expect(mocks.loadProviderNames).toHaveBeenCalledOnce();
+    expect(mocks.preflightAndCommitProfileChanges).not.toHaveBeenCalled();
+  });
 });
