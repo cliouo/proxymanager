@@ -1,9 +1,13 @@
 'use client';
 
 import type { ComponentType, ReactNode } from 'react';
+import type { Modifier } from '@dnd-kit/core';
 import { cn } from '@/ui/lib/cn';
 import { Flag, describeNode } from '@/ui/viz/nodes';
 import { highlightRanges } from './model';
+
+/** Vertical-only dragging. */
+export const lockX: Modifier = ({ transform }) => ({ ...transform, x: 0 });
 
 type IconType = ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
 

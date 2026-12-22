@@ -32,7 +32,10 @@ export function GroupsWorkspace({ children }: { children: ReactNode }) {
   const selectedId = params?.id ? decodeURIComponent(params.id) : null;
   const groups = useMemo(() => book.data?.groups ?? [], [book.data]);
   const groupNames = useMemo(() => new Set(groups.map((g) => g.name)), [groups]);
-  const summaryCtx = useMemo(() => ({ catalog, groupNames, subsById: catalog.subsById }), [catalog, groupNames]);
+  const summaryCtx = useMemo(
+    () => ({ catalog, groupNames, subsById: catalog.subsById, groups, templates: templates.data }),
+    [catalog, groupNames, groups, templates.data],
+  );
   const frontPools = useMemo(() => frontPoolNames(groups), [groups]);
 
   const brokenBindings = useMemo(() => {

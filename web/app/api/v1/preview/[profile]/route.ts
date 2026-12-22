@@ -32,9 +32,7 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
   const view = new URL(request.url).searchParams.get('view');
   const contentOnly = view === 'content';
   const metaOnly = view === 'meta';
-  const nodeTypes = contentOnly
-    ? undefined
-    : Object.fromEntries(extractStructured(resolved.content).proxies.map((proxy) => [proxy.name, proxy.type]));
+  const structured = contentOnly ? undefined : extractStructured(resolved.content);
   return Response.json(
     {
       data: {
@@ -45,11 +43,14 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
         unmatched_anchors: resolved.unmatchedAnchors,
         inlined_proxy_count: resolved.inlinedProxyCount,
         proxy_group_count: resolved.proxyGroupCount,
-        ...(!contentOnly
+        ...(structured
           ? {
               node_names: resolved.nodeNames,
               nodes_by_sub: resolved.nodesBySub,
-              node_types: nodeTypes,
+              node_types: Object.fromEntries(
+                structured.proxies.map((proxy) => [proxy.name, proxy.type]),
+              ),
+              has_proxy_providers: structured.hasProxyProviders,
               collisions: resolved.collisions,
               subscriptions: resolved.subscriptions,
             }

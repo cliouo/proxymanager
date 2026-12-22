@@ -98,6 +98,20 @@ function validate(form: Form, taken: Set<string>, original?: string) {
   return errors;
 }
 
+/** Replace the summary usage with the actual referencing rules once they are loaded. */
+function withRules(baseUse: Usage | undefined, name: string | undefined, rows: Rule[] | undefined): Usage | undefined {
+  if (!name || !baseUse) return baseUse;
+  const matched = (rows ?? []).filter((r) => r.type === 'RULE-SET' && r.value === name);
+  if (matched.length === 0) return baseUse;
+  const active = matched.filter((r) => r.enabled !== false);
+  return {
+    ...baseUse,
+    active,
+    disabled: matched.filter((r) => r.enabled === false),
+    injected: baseUse.inBase || active.length > 0,
+  };
+}
+
 export function RuleSetSheet({
   target,
   onClose,
@@ -156,19 +170,7 @@ export function RuleSetSheet({
   const set = <K extends keyof Form>(key: K, value: Form[K]) => setForm((f) => ({ ...f, [key]: value }));
   const show = (key: keyof Form) => (touched ? errors[key] : undefined);
   const baseUse = meta ? usage.get(meta.name) : undefined;
-  const use = useMemo<Usage | undefined>(() => {
-    if (!meta || !baseUse) return baseUse;
-    const matched = (ruleSetRules.data?.data ?? []).filter((r) => r.type === 'RULE-SET' && r.value === meta.name);
-    if (matched.length === 0) return baseUse;
-    const active = matched.filter((r) => r.enabled !== false);
-    const disabled = matched.filter((r) => r.enabled === false);
-    return {
-      ...baseUse,
-      active,
-      disabled,
-      injected: baseUse.inBase || active.length > 0,
-    };
-  }, [meta, baseUse, ruleSetRules.data]);
+  const use = withRules(baseUse, meta?.name, ruleSetRules.data?.data);
   const inUse = !!use && (use.active.length > 0 || use.disabled.length > 0 || (use.summaryCount ?? 0) > 0 || use.inBase);
 
   const submit = async () => {

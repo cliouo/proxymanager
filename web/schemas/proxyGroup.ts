@@ -137,6 +137,23 @@ function quarantineStoredRelay(raw: unknown): unknown {
 export const HEALTH_CHECK_TYPES = ['url-test', 'fallback', 'load-balance'] as const;
 
 /**
+ * Soft per-group member preferences: node/group names that may legitimately
+ * be offline. Managed metadata — never emitted to YAML nor merged from
+ * templates. Duplicates collapse to their first occurrence.
+ */
+const MemberPreferenceListSchema = z
+  .array(z.string().min(1))
+  .max(5000)
+  .transform((names) => [...new Set(names)]);
+
+const MemberPreferenceShape = {
+  /** Order of the final members (minimal prefix); unlisted members follow in base order. */
+  member_order: MemberPreferenceListSchema.optional(),
+  /** Exact node names removed from the dynamic/bound source. Fixed `proxies` are unaffected. */
+  excluded_nodes: MemberPreferenceListSchema.optional(),
+};
+
+/**
  * The mihomo native fields, all optional so they can either come from the
  * group directly or be filled in by a referenced template at render time.
  * `name` and `type` are required at the resolved level — required here too
@@ -272,6 +289,7 @@ export const ProxyGroupSchema = z.preprocess(
     legacy_type: z.literal('relay').optional(),
     /** Original chain target, retained for an explicit relay migration only. */
     legacy_dialer_proxy: z.string().optional(),
+    ...MemberPreferenceShape,
     ...ProxyGroupNativeShape,
     'exclude-type': StoredProxyGroupExcludeTypeSchema.optional(),
   }),
@@ -287,6 +305,7 @@ export const ProxyGroupCreateSchema = z.object({
   section: z.string().optional(),
   rank: z.number().int().nonnegative().optional(),
   notes: z.string().optional(),
+  ...MemberPreferenceShape,
   ...ProxyGroupNativeShape,
 });
 
@@ -302,6 +321,9 @@ export const ProxyGroupUpdateSchema = z.object({
   legacy_type: z.null().optional(),
   /** Clear the retained legacy chain target after migrating it explicitly. */
   legacy_dialer_proxy: z.null().optional(),
+  /** `null` restores the default order / clears every exclusion. */
+  member_order: MemberPreferenceListSchema.nullable().optional(),
+  excluded_nodes: MemberPreferenceListSchema.nullable().optional(),
   name: z.string().min(1).optional(),
   type: ProxyGroupTypeSchema.optional(),
   proxies: z.array(z.string()).optional(),
@@ -328,6 +350,12 @@ export const ProxyGroupUpdateSchema = z.object({
   'disable-udp': z.boolean().optional(),
   hidden: z.boolean().optional(),
   icon: z.string().optional(),
+});
+
+/** Body of `PATCH /api/v1/proxy-groups/{id}`: the patch plus an optional concurrency guard. */
+export const ProxyGroupPatchRequestSchema = ProxyGroupUpdateSchema.extend({
+  /** config:version the edit was based on; a mismatch is refused with 412. */
+  expectedVersion: z.number().int().nonnegative().optional(),
 });
 
 /**

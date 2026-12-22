@@ -639,6 +639,27 @@ describe('Phase 1″ Dependency-Stamped Render Artifact Cache & 1-RTT 304 Gate',
     expect(state.resolveConfigCalls).toBe(1);
   });
 
+  it('6b. An artifact written under the previous schema version is never served', async () => {
+    const tok = profileToken();
+    const url = `https://pm.test/api/sub/${tok}/home`;
+    await (await profileGET(new Request(url), profileCtx(tok))).text();
+    // Rewrite every stored artifact as if the previous release had produced it.
+    let downgraded = 0;
+    for (const [key, entry] of backing.kv) {
+      const text = typeof entry.value === 'string' ? entry.value : JSON.stringify(entry.value);
+      if (!key.includes('artifact') || !text.includes('"v":2')) continue;
+      const old = text.replaceAll('"v":2', '"v":1');
+      entry.value = typeof entry.value === 'string' ? old : JSON.parse(old);
+      downgraded += 1;
+    }
+    expect(downgraded).toBeGreaterThan(0);
+    resetL1ArtifactCache(instanceA);
+    state.resolveConfigCalls = 0;
+    const res = await profileGET(new Request(url), profileCtx(tok));
+    expect(res.status).toBe(200);
+    expect(state.resolveConfigCalls).toBe(1);
+  });
+
   it('7. ?noCache=1 always bypasses the artifact cache and refreshes upstream', async () => {
     const tok = profileToken();
     const baseUrl = `https://pm.test/api/sub/${tok}/home`;

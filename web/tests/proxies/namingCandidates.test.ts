@@ -326,3 +326,31 @@ describe('policy-aware candidate inference and membership', () => {
     expect(applyRenameTemplate(rendered, config).proxies).toEqual(rendered);
   });
 });
+
+describe('soft member preferences', () => {
+  const migrate = (names: Record<string, string | null>, member_order: string[], excluded_nodes?: string[]) => {
+    const old = Object.keys(names).map((name) => node(name, name));
+    const next = Object.entries(names).flatMap(([id, name]) => (name ? [node(id, name)] : []));
+    const input = { ...group({ filter: undefined }), preferences: { member_order, excluded_nodes } };
+    return analyzeNamingCandidate(template, [{ ...profile([input]), before: old, after: next }], []);
+  };
+
+  it('renames 01→02 and 02→03 at once and keeps stale records without blocking', () => {
+    const result = migrate({ '01': '02', '02': '03' }, ['01', 'gone', '02'], ['02']);
+    expect(result.preferenceMigrations).toEqual([
+      { profileId: 'p', groupId: 'g', member_order: ['02', 'gone', '03'], excluded_nodes: ['03'] },
+    ]);
+    expect(result.references).toEqual([]);
+    expect(result.blocked).toBe(false);
+  });
+
+  it('does not hand a removed node\'s record to the node that takes over its name', () => {
+    const result = migrate({ '01': null, '02': '01' }, ['01', '02']);
+    expect(result.preferenceMigrations?.[0].member_order).toEqual(['01']);
+    expect(migrate({ '01': null, '02': '01' }, ['01']).preferenceMigrations?.[0].member_order).toEqual([]);
+  });
+
+  it('reports nothing when no preference changes', () => {
+    expect(migrate({ a: 'a' }, ['a', 'gone']).preferenceMigrations).toEqual([]);
+  });
+});

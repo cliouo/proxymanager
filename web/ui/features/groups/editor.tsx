@@ -45,11 +45,10 @@ import { GROUP_TYPES, groupTypeMeta, LineDot, PolicyChip, useLineColors } from '
 import { describeNode, Flag } from '@/ui/viz/nodes';
 import { Note, Section } from './bits';
 import { useWorkspace } from './context';
-import { afterGroupWrite, groupApi, putGroupLocally } from './data';
+import { afterGroupWrite, groupApi, GroupConflictError, patchGroup, putGroupLocally } from './data';
 import { registerDirtyCheck } from './guard';
 import { MembersComposer } from './members';
 import {
-  autoMembers,
   buildPatch,
   createBody,
   DEFAULT_TEST_URL,
@@ -57,6 +56,7 @@ import {
   inheritedFields,
   isHealthType,
   LB_STRATEGIES,
+  membersView,
   sameDraft,
   TEMPLATE_FIELD_LABELS,
   templateFieldText,
@@ -125,17 +125,18 @@ function GroupEditor({ group }: { group: ProxyGroup }) {
   const router = useRouter();
   const { color } = useLineColors();
   const [draft, setDraft] = useState<Draft>(() => toDraft(group));
-  const [seen, setSeen] = useState(group);
+  /** The server copy this form was filled from. */
+  const [base, setBase] = useState(group);
   const [saving, setSaving] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
 
   // A fresh server copy replaces the form unless the user is mid-edit.
-  if (seen !== group) {
-    setSeen(group);
-    if (sameDraft(draft, toDraft(seen))) setDraft(toDraft(group));
+  const initial = useMemo(() => toDraft(base), [base]);
+  if (base !== group && sameDraft(draft, initial)) {
+    setBase(group);
+    setDraft(toDraft(group));
   }
 
-  const initial = useMemo(() => toDraft(group), [group]);
   const dirty = !sameDraft(draft, initial);
   const set = (patch: Partial<Draft>) => setDraft((current) => ({ ...current, ...patch }));
 
@@ -147,17 +148,14 @@ function GroupEditor({ group }: { group: ProxyGroup }) {
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [dirty]);
 
-  const { groups, catalog, ruleCounts, templates, profileId } = ws;
-  const auto = useMemo(
-    () => autoMembers(catalog.names ?? [], draft.filter, draft.excludeFilter, draft.excludeType, catalog.types),
-    [catalog.names, catalog.types, draft.filter, draft.excludeFilter, draft.excludeType],
-  );
+  const { groups, ruleCounts, templates, profileId, summaryCtx } = ws;
+  const view = useMemo(() => membersView(draft, group, summaryCtx), [draft, group, summaryCtx]);
   const otherNames = useMemo(() => new Set(groups.filter((g) => g.id !== group.id).map((g) => g.name)), [groups, group.id]);
   const errors = validateDraft(draft, {
     original: group,
     otherNames,
-    regexError: auto.error,
-    excludeError: auto.excludeError,
+    regexError: view.error,
+    excludeError: view.excludeError,
   });
   const errorCount = Object.keys(errors).length;
 
@@ -170,6 +168,11 @@ function GroupEditor({ group }: { group: ProxyGroup }) {
   const rulesHref = `${ws.path('rules')}?policy=${encodeURIComponent(group.name)}`;
   const position = groups.findIndex((g) => g.id === group.id) + 1;
 
+  const discard = () => {
+    setBase(group);
+    setDraft(toDraft(group));
+  };
+
   const save = async () => {
     if (!dirty || saving) return;
     if (errorCount > 0) {
@@ -178,20 +181,43 @@ function GroupEditor({ group }: { group: ProxyGroup }) {
     }
     const patch = buildPatch(group, draft);
     if (Object.keys(patch).length === 0) {
-      setDraft(initial);
+      discard();
       return;
+    }
+    if (!sameDraft(initial, toDraft(group))) {
+      const overwrite = await confirmAction({
+        title: `「${group.name}」刚刚在别处被修改过`,
+        description: '继续保存会用你现在填写的内容覆盖那次修改；取消后可以点「放弃」查看最新内容。',
+        confirmText: '仍然保存',
+        tone: 'danger',
+      });
+      if (!overwrite) return;
+    }
+    if ((draft.mode === 'auto' || draft.mode === 'bound') && view.resolved?.emptied && !view.external) {
+      const target = view.resolved.members[0];
+      const go = await confirmAction({
+        title: '保存后这个组没有可用成员',
+        description:
+          target === 'REJECT'
+            ? '筛选和排除之后一个成员都不剩，经过它的流量会被拒绝，直到有节点重新匹配。'
+            : `筛选和排除之后一个成员都不剩，会改用空成员兜底 ${target}。`,
+        confirmText: '仍然保存',
+        tone: 'danger',
+      });
+      if (!go) return;
     }
     setSaving(true);
     try {
-      const updated = await groupApi.patch(profileId, group.id, patch);
+      const updated = await patchGroup(profileId, group, patch);
       putGroupLocally(profileId, updated);
-      setSeen(updated);
+      setBase(updated);
       setDraft(toDraft(updated));
       afterGroupWrite(profileId);
       const cascaded = patch.name !== undefined ? ruleCount + parents.length + dialerUsers.length : 0;
       notify.success('已保存', cascaded > 0 ? `引用它的 ${cascaded} 处已同步改成新名字` : undefined);
     } catch (error) {
-      notify.error(error, '保存失败');
+      if (error instanceof GroupConflictError) notify.warn(error.message);
+      else notify.error(error, '保存失败');
     } finally {
       setSaving(false);
     }
@@ -394,7 +420,7 @@ function GroupEditor({ group }: { group: ProxyGroup }) {
           draft={draft}
           set={set}
           errors={errors}
-          auto={auto}
+          view={view}
           brokenReason={ws.brokenBindings.get(group.id)}
         />
       </Section>
@@ -438,7 +464,7 @@ function GroupEditor({ group }: { group: ProxyGroup }) {
         visible={dirty}
         saving={saving}
         onSave={() => void save()}
-        onDiscard={() => setDraft(initial)}
+        onDiscard={discard}
         message={errorCount > 0 ? `有 ${errorCount} 处需要修正` : '有未保存的修改'}
       />
     </div>

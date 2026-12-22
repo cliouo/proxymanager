@@ -11,7 +11,6 @@ import {
   useSensor,
   useSensors,
   type DragEndEvent,
-  type Modifier,
 } from '@dnd-kit/core';
 import {
   arrayMove,
@@ -28,9 +27,10 @@ import { cn } from '@/ui/lib/cn';
 import { Badge, Button, Field, Input, MultiCombobox, Select, Skeleton, Switch, type ComboOption } from '@/ui/primitives';
 import { LineDot, PolicyChip, useLineColors } from '@/ui/viz/lines';
 import { describeNode, Flag, NodeName } from '@/ui/viz/nodes';
-import { NodeChip, Note } from './bits';
+import { lockX, NodeChip, Note } from './bits';
 import { useWorkspace } from './context';
 import { renderErrorText } from './data';
+import { MemberOrderList } from './member-order';
 import {
   ADAPTER_TYPES,
   ancestorsOf,
@@ -39,14 +39,16 @@ import {
   manualMembersEmptyHint,
   memberSummary,
   REGION_PRESETS,
+  setFixedMembers,
+  sourceChange,
   sourceLabel,
+  type AutoResult,
   type Draft,
   type DraftErrors,
   type MemberKind,
   type MemberMode,
+  type MembersView,
 } from './model';
-
-export const lockX: Modifier = ({ transform }) => ({ ...transform, x: 0 });
 
 const KIND_LABEL: Record<MemberKind, string> = { group: '策略组', node: '节点', builtin: '内置', missing: '找不到' };
 
@@ -294,20 +296,27 @@ function ModePicker({ value, onChange }: { value: MemberMode; onChange: (mode: M
 
 /* ─── auto: include all + regex ──────────────────────────────────────── */
 
-export interface AutoResult {
-  matched: string[];
-  error: string | null;
-  excludeError: string | null;
-  typeDropped: number;
-}
-
 const PREVIEW_LIMIT = 60;
 
 /** Live list of matched nodes; failed renders and empty matches explain themselves. */
-export function MatchPreview({ auto, filter, extraCount = 0 }: { auto: AutoResult; filter: string; extraCount?: number }) {
+export function MatchPreview({
+  auto,
+  filter,
+  nodeNames,
+  extraCount = 0,
+  countsOnly = false,
+}: {
+  auto: AutoResult;
+  filter: string;
+  /** Candidate nodes (null while the catalog is unavailable). */
+  nodeNames: string[] | null;
+  extraCount?: number;
+  /** The matched nodes are already listed elsewhere: show the counts and the unmatched ones. */
+  countsOnly?: boolean;
+}) {
   const { catalog } = useWorkspace();
   const [showRest, setShowRest] = useState(false);
-  if (!catalog.names) {
+  if (!nodeNames) {
     if (catalog.error) {
       return (
         <Note tone="warn" icon={AlertTriangle} title="暂时无法预览匹配结果">
@@ -331,17 +340,17 @@ export function MatchPreview({ auto, filter, extraCount = 0 }: { auto: AutoResul
     );
   }
   const matchedSet = new Set(auto.matched);
-  const rest = catalog.names.filter((n) => !matchedSet.has(n));
+  const rest = nodeNames.filter((n) => !matchedSet.has(n));
   return (
     <DataView
       label="匹配节点预览"
-      summary={`匹配 ${auto.matched.length} / ${catalog.names.length} 个节点${auto.typeDropped > 0 ? `（排除 ${auto.typeDropped} 个协议）` : ''}`}
+      summary={`匹配 ${auto.matched.length} / ${nodeNames.length} 个节点${auto.typeDropped > 0 ? `（排除 ${auto.typeDropped} 个协议）` : ''}`}
       items={auto.matched.map((name) => ({ value: name, label: name }))}
     >
       <div className="flex flex-col gap-2 rounded-lg border border-line bg-surface-2/50 p-3">
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-ink-3">
           <span>
-            匹配 <span className="tnum font-semibold text-ink">{auto.matched.length}</span> / {catalog.names.length} 个节点
+            匹配 <span className="tnum font-semibold text-ink">{auto.matched.length}</span> / {nodeNames.length} 个节点
             {auto.typeDropped > 0 && <span>（另有 {auto.typeDropped} 个因协议类型被排除）</span>}
           </span>
           {rest.length > 0 && (
@@ -352,9 +361,9 @@ export function MatchPreview({ auto, filter, extraCount = 0 }: { auto: AutoResul
         </div>
         {auto.matched.length === 0 ? (
           <p className="text-xs text-warn">
-            {extraCount > 0 ? '没有节点被自动纳入，组里只剩固定成员。' : '没有任何节点匹配。保存后这个组没有可用成员，最终配置会校验失败。'}
+            {extraCount > 0 ? '没有节点被自动纳入，组里只剩固定成员。' : '没有任何节点匹配。保存后这个组会改用空成员兜底，没有设置兜底就拒绝（REJECT）经过它的流量。'}
           </p>
-        ) : (
+        ) : countsOnly ? null : (
           <div className="flex flex-wrap gap-1.5">
             {auto.matched.slice(0, PREVIEW_LIMIT).map((name) => (
               <NodeChip key={name} name={name} filter={filter} />
@@ -400,11 +409,13 @@ function AutoFields({
   set,
   errors,
   auto,
+  nodeNames,
 }: {
   draft: Draft;
   set: (patch: Partial<Draft>) => void;
   errors: DraftErrors;
   auto: AutoResult;
+  nodeNames: string[] | null;
 }) {
   const { catalog } = useWorkspace();
   const typeCounts = useMemo(() => {
@@ -465,7 +476,15 @@ function AutoFields({
           )}
         </Field>
       </div>
-      <MatchPreview auto={auto} filter={draft.filter} extraCount={draft.proxies.length} />
+      {!auto.excludeError && (
+        <MatchPreview
+          auto={auto}
+          filter={draft.filter}
+          nodeNames={nodeNames}
+          extraCount={draft.proxies.length}
+          countsOnly={draft.mode === 'auto'}
+        />
+      )}
     </div>
   );
 }
@@ -474,12 +493,12 @@ function AutoFields({
 
 function BoundFields({
   draft,
-  set,
+  onSourceChange,
   errors,
   brokenReason,
 }: {
   draft: Draft;
-  set: (patch: Partial<Draft>) => void;
+  onSourceChange: (id: string) => void;
   errors: DraftErrors;
   brokenReason: string | undefined;
 }) {
@@ -517,7 +536,7 @@ function BoundFields({
           <Select
             id={id}
             value={draft.boundSubscriptionId || undefined}
-            onValueChange={(value) => set({ boundSubscriptionId: value })}
+            onValueChange={onSourceChange}
             options={options}
             placeholder="选择要绑定的订阅源"
             invalid={!!errors.members}
@@ -530,17 +549,9 @@ function BoundFields({
         </Note>
       )}
       {selected && nodes && nodes.length > 0 && (
-        <div className="flex flex-col gap-2 rounded-lg border border-line bg-surface-2/50 p-3">
-          <div className="flex items-center gap-1.5 text-xs text-ink-3">
-            <RefreshCw size={12} />
-            当前 <span className="tnum font-semibold text-ink">{nodes.length}</span> 个节点，来自「{sourceLabel(selected)}」
-          </div>
-          <div className="flex flex-wrap gap-1.5">
-            {nodes.slice(0, PREVIEW_LIMIT).map((name) => (
-              <NodeChip key={name} name={name} />
-            ))}
-            {nodes.length > PREVIEW_LIMIT && <span className="px-1.5 text-xs text-ink-3">+{nodes.length - PREVIEW_LIMIT}</span>}
-          </div>
+        <div className="flex items-center gap-1.5 text-xs text-ink-3">
+          <RefreshCw size={12} />
+          当前 <span className="tnum font-semibold text-ink">{nodes.length}</span> 个节点，来自「{sourceLabel(selected)}」
         </div>
       )}
       {selected && !nodes && catalog.error && !brokenReason ? (
@@ -552,6 +563,72 @@ function BoundFields({
   );
 }
 
+/* ─── fixed members ──────────────────────────────────────────────────── */
+
+/** Add/remove only — their order lives in the final member list below. */
+function FixedMembers({
+  value,
+  onChange,
+  options,
+  kindOf,
+}: {
+  value: string[];
+  onChange: (value: string[]) => void;
+  options: ComboOption[];
+  kindOf: (name: string) => MemberKind;
+}) {
+  return (
+    <div className="flex flex-col gap-2 border-t border-line pt-4">
+      <div>
+        <div className="text-xs font-medium text-ink-2">固定成员</div>
+        <p className="mt-0.5 text-xs text-ink-3">
+          可选。不受筛选影响，始终在组里，例如再放一个 DIRECT 或其他策略组。默认排在自动纳入的节点前面，可以在下方的成员列表里调整位置。
+        </p>
+      </div>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {value.map((name) => {
+          const kind = kindOf(name);
+          return (
+            <span
+              key={name}
+              className={cn(
+                'inline-flex h-7 max-w-[260px] items-center gap-1 rounded-full border border-line bg-surface pl-2 pr-1 text-xs',
+                kind === 'missing' && 'border-bad text-bad',
+              )}
+              title={kind === 'missing' ? '这个名字既不是节点也不是策略组，最终配置会因此失败' : name}
+            >
+              {kind === 'missing' && <AlertTriangle size={12} className="shrink-0" />}
+              {kind === 'node' ? <NodeName name={name} /> : <span className="truncate">{name}</span>}
+              <UiButton
+                type="button"
+                aria-label={`移除固定成员「${name}」`}
+                onClick={() => onChange(value.filter((v) => v !== name))}
+                className="flex size-5 shrink-0 items-center justify-center rounded-full text-ink-4 hover:bg-surface-2 hover:text-ink"
+              >
+                <X size={12} />
+              </UiButton>
+            </span>
+          );
+        })}
+        <MultiCombobox
+          value={value}
+          onChange={onChange}
+          options={options}
+          className="[&>span]:hidden"
+          width={330}
+          searchPlaceholder="搜索策略组、节点或内置策略…"
+          emptyText="没有匹配的成员"
+          trigger={
+            <Button size="sm" icon={Plus}>
+              添加固定成员
+            </Button>
+          }
+        />
+      </div>
+    </div>
+  );
+}
+
 /* ─── composer ───────────────────────────────────────────────────────── */
 
 export function MembersComposer({
@@ -559,22 +636,33 @@ export function MembersComposer({
   draft,
   set,
   errors,
-  auto,
+  view,
   brokenReason,
 }: {
   group: ProxyGroup;
   draft: Draft;
   set: (patch: Partial<Draft>) => void;
   errors: DraftErrors;
-  auto: AutoResult;
+  view: MembersView;
   brokenReason: string | undefined;
 }) {
   const { options, kindOf } = useMemberOptions(group.name);
-  const { catalog } = useWorkspace();
+  const { catalog, summaryCtx } = useWorkspace();
+  const [highlight, setHighlight] = useState<string | null>(null);
+  const auto: AutoResult = {
+    matched: view.resolved?.matchedNodes ?? [],
+    error: view.error,
+    excludeError: view.excludeError,
+    typeDropped: view.resolved?.typeDropped ?? 0,
+  };
+  const changeFixed = (proxies: string[]) => {
+    setHighlight(proxies.find((name) => !draft.proxies.includes(name)) ?? null);
+    set(setFixedMembers(draft, proxies, view));
+  };
   const dynamic = draft.mode === 'auto' || (draft.mode === 'raw' && (draft.includeAll || !!group['include-all']));
   const emptyHint = !dynamic && draft.mode === 'raw' && (group.use?.length || group['include-all-providers'])
     ? '手动成员为空；成员由外部 provider 动态提供。'
-    : manualMembersEmptyHint(dynamic, catalog.names && !auto.error && !auto.excludeError ? auto.matched.length : null);
+    : manualMembersEmptyHint(dynamic, view.resolved ? auto.matched.length : null);
   const typeHint =
     draft.type === 'select'
       ? '第一个成员是默认选中的出口。'
@@ -589,7 +677,7 @@ export function MembersComposer({
 
   return (
     <div className="flex flex-col gap-4">
-      <ModePicker value={draft.mode} onChange={(mode) => set({ mode })} />
+      <ModePicker value={draft.mode} onChange={(mode) => set(sourceChange(draft, { mode }, group))} />
 
       {draft.mode === 'raw' && (
         <Note tone="info" icon={FileCode2} title="原始写法">
@@ -622,28 +710,36 @@ export function MembersComposer({
       )}
 
       {(draft.mode === 'auto' || (draft.mode === 'raw' && draft.includeAll)) && (
-        <AutoFields draft={draft} set={set} errors={errors} auto={auto} />
+        <AutoFields draft={draft} set={set} errors={errors} auto={auto} nodeNames={view.nodeNames} />
       )}
 
       {draft.mode === 'auto' && (
-        <div className="flex flex-col gap-2 border-t border-line pt-4">
-          <div>
-            <div className="text-xs font-medium text-ink-2">固定成员</div>
-            <p className="mt-0.5 text-xs text-ink-3">可选。排在自动纳入的节点前面，例如再放一个 DIRECT 或其他策略组。</p>
-          </div>
-          <PickList
-            value={draft.proxies}
-            onChange={(proxies) => set({ proxies })}
-            type={draft.type}
-            options={options}
-            kindOf={kindOf}
-            addLabel="添加固定成员"
-            emptyHint={emptyHint}
-          />
-        </div>
+        <FixedMembers value={draft.proxies} onChange={changeFixed} options={options} kindOf={kindOf} />
       )}
 
-      {draft.mode === 'bound' && <BoundFields draft={draft} set={set} errors={errors} brokenReason={brokenReason} />}
+      {draft.mode === 'bound' && (
+        <BoundFields
+          draft={draft}
+          onSourceChange={(boundSubscriptionId) => set(sourceChange(draft, { boundSubscriptionId }, group))}
+          errors={errors}
+          brokenReason={brokenReason}
+        />
+      )}
+
+      {(draft.mode === 'auto' || (draft.mode === 'bound' && !!view.nodeNames?.length)) && (
+        <div className={cn(draft.mode === 'auto' && 'border-t border-line pt-4')}>
+          <MemberOrderList
+            draft={draft}
+            set={set}
+            view={view}
+            kindOf={kindOf}
+            groupNames={summaryCtx.groupNames}
+            outdated={catalog.outdated}
+            highlight={highlight}
+          />
+          {draft.mode === 'auto' && errors.members && <p className="mt-2 text-xs text-bad">{errors.members}</p>}
+        </div>
+      )}
     </div>
   );
 }

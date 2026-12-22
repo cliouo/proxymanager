@@ -12,6 +12,7 @@ import { afterGroupWrite, groupApi, putGroupLocally } from './data';
 import { MatchPreview, PickList, RegionQuickFill, useMemberOptions } from './members';
 import {
   autoMembers,
+  chainCloneNames,
   createBody,
   DEFAULT_TEST_URL,
   isHealthType,
@@ -47,6 +48,8 @@ const BLANK: Omit<Draft, 'name' | 'type' | 'mode'> = {
   excludeFilter: '',
   excludeType: [],
   boundSubscriptionId: '',
+  memberOrder: [],
+  excludedNodes: [],
   url: '',
   interval: '',
   tolerance: '',
@@ -99,9 +102,13 @@ export function CreateGroupDialog({ open, onOpenChange }: { open: boolean; onOpe
   );
   const defaultSection = preset === 'region' && sections.includes('地区') ? '地区' : '';
   const sectionValue = section ?? defaultSection;
+  const candidates = useMemo(() => {
+    const clones = chainCloneNames(ws.groups);
+    return ws.catalog.names?.filter((n) => !clones.has(n)) ?? null;
+  }, [ws.catalog.names, ws.groups]);
   const auto = useMemo(
-    () => autoMembers(ws.catalog.names ?? [], filter, '', [], ws.catalog.types),
-    [ws.catalog.names, ws.catalog.types, filter],
+    () => autoMembers(candidates ?? [], filter, '', [], ws.catalog.types),
+    [candidates, ws.catalog.types, filter],
   );
 
   const suggest = (base: string) => {
@@ -283,7 +290,7 @@ export function CreateGroupDialog({ open, onOpenChange }: { open: boolean; onOpe
                     placeholder="(?i)港|HK|Hong Kong"
                     onChange={(event) => setFilter(event.target.value)}
                   />
-                  {filter.trim() && <MatchPreview auto={auto} filter={filter} />}
+                  {filter.trim() && <MatchPreview auto={auto} filter={filter} nodeNames={candidates} />}
                 </div>
               )}
             </Field>

@@ -78,6 +78,8 @@ export const GET = withProblemDetails(async (request: Request, ctx: Ctx) => {
     providerUrlBase,
     noCache,
     defer: createRouteDefer(),
+    // The .conf syntax keeps uncustomized groups dynamic (policy-regex-filter).
+    ...(asShadowrocket ? { materializeDynamicGroups: false } : {}),
   };
   Object.defineProperty(renderOpts, Symbol.for('proxymanager.preloadedProfile'), {
     value: record,

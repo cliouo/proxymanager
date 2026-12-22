@@ -1,7 +1,7 @@
 import { extendZodWithOpenApi, OpenAPIRegistry } from '@asteasolutions/zod-to-openapi';
 import * as z from 'zod';
 import { ProxyGroupReorderSchema, RuleMoveSchema } from '@/schemas/reorder';
-import { ProxyGroupSchema } from '@/schemas/proxyGroup';
+import { ProxyGroupPatchRequestSchema, ProxyGroupSchema } from '@/schemas/proxyGroup';
 
 import {
   BaseConfigSchema,
@@ -696,6 +696,7 @@ const ruleSummary = z.object({
   anchors: z.record(z.string(), z.object({ total: z.number(), active: z.number() })),
 });
 registry.register('ProxyGroupReorder', ProxyGroupReorderSchema);
+registry.register('ProxyGroupPatch', ProxyGroupPatchRequestSchema);
 registry.register('RuleMove', RuleMoveSchema);
 registry.register('RuleSummary', ruleSummary);
 registry.registerPath({
@@ -827,6 +828,31 @@ registry.registerPath({
     },
     412: { description: 'Stale version; order unchanged' },
     422: { description: 'Invalid ID set or final configuration' },
+  },
+});
+registry.registerPath({
+  method: 'patch',
+  path: '/api/v1/proxy-groups/{id}',
+  summary: 'Update one proxy-group',
+  description:
+    'Only the supplied fields change; null clears a nullable field. A rename cascades to other groups (proxies, member_order, dialer-proxy) and rule policies in the same commit. member_order and excluded_nodes are soft preferences: offline names are kept and ignored when rendering. Both are cleared when kind becomes manual, or when bound_subscription_id changes without new values in the same request.',
+  request: {
+    query: ProfileScopeQuery,
+    params: z.object({ id: z.uuid() }),
+    body: {
+      required: true,
+      content: { 'application/json': { schema: ProxyGroupPatchRequestSchema } },
+    },
+  },
+  responses: {
+    200: {
+      description: 'Updated group',
+      content: { 'application/json': { schema: z.object({ data: ProxyGroupSchema }) } },
+    },
+    404: { description: 'Group not in this profile' },
+    409: { description: 'Another group already uses the new name' },
+    412: { description: 'expectedVersion is stale or a concurrent write won; nothing changed' },
+    422: { description: 'Invalid final configuration' },
   },
 });
 registry.registerPath({

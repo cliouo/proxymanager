@@ -431,6 +431,50 @@ describe('chained-proxy ops — integration with the proxy-group service', () =>
     expect(poolOf()?.['exclude-filter']).toBeUndefined();
   });
 
+  it('keeps member preferences across update, delete, undo and redo of a smart pool', async () => {
+    const { chainedProxyScenario } = scenarioMod;
+    const ctx = {
+      actor: 'test',
+      profileId: PID,
+      taxonomy: {
+        all: async () => ({}),
+        get: async () => null,
+        set: async () => undefined,
+        delete: async () => false,
+      },
+      base: {} as never,
+      rules: {} as never,
+    };
+    const { ops, inverses } = chainedProxyScenario;
+    await ops['create-smart-pool-chain'](ctx, { backend: 'B', strategy: 'fallback' });
+    const store = bucket(`proxy-groups:${PID}`);
+    const pool = () => (Array.from(store.values()) as ProxyGroup[]).find((g) => g.name === 'pool:B');
+    const custom = { member_order: ['n2'], excluded_nodes: ['n3'], 'exclude-filter': 'mine' };
+    store.set(pool()!.id, { ...pool()!, ...custom });
+
+    await ops['update-smart-pool'](ctx, { poolName: 'pool:B', strategy: 'url-test' });
+    expect(pool()).toMatchObject(custom);
+
+    const { events } = await ops['delete-pool-chain'](ctx, { chainName: 'chain:pool-to-B' });
+    expect(pool()).toBeUndefined();
+    const undone = await inverses!['delete-pool-chain'](ctx, events[0] as never);
+    expect(pool()).toMatchObject(custom);
+
+    // Undoing the restore captures the live pool, not the first snapshot.
+    store.set(pool()!.id, { ...pool()!, member_order: ['n9'] });
+    const again = await inverses!['create-pool-chain'](ctx, undone.events[0] as never);
+    await inverses!['delete-pool-chain'](ctx, again.events[0] as never);
+    expect(pool()?.member_order).toEqual(['n9']);
+    await ops['delete-pool-chain'](ctx, { chainName: 'chain:pool-to-B' });
+
+    // Events recorded before these fields existed still restore.
+    const legacy = structuredClone(events[0]) as { before: { smart: Record<string, unknown> } };
+    for (const key of ['excludeFilter', 'memberOrder', 'excludedNodes']) delete legacy.before.smart[key];
+    await inverses!['delete-pool-chain'](ctx, legacy as never);
+    expect(pool()?.['exclude-filter']).toBe('^B$');
+    expect(pool()?.member_order).toBeUndefined();
+  });
+
   it('create-pool-chain rejects backend appearing in fronts', async () => {
     const { chainedProxyScenario } = scenarioMod;
     const ctx = {

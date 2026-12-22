@@ -1,4 +1,5 @@
 import { ProblemDetailsError } from '@/lib/http/problem';
+import { renameMemberPreferences } from '@/lib/proxies/groupMembers';
 import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { getProxyGroup, getProxyGroupByName, listProxyGroups } from '@/lib/repos/proxyGroupsRepo';
 import { getProxyGroupTemplate } from '@/lib/repos/proxyGroupTemplatesRepo';
@@ -40,6 +41,28 @@ async function assertTemplateExists(templateId: string | undefined): Promise<voi
   }
 }
 
+/**
+ * Keep the soft member preferences consistent with the member source. They are
+ * dropped for static groups, and when the bound subscription changes unless the
+ * same request supplies values for the new source. Empty lists are not stored.
+ */
+function normalizeMemberPreferences(
+  group: ProxyGroup,
+  change?: { previous: ProxyGroup; patch: ProxyGroupUpdate },
+): void {
+  const sourceChanged =
+    !!change && change.previous.bound_subscription_id !== group.bound_subscription_id;
+  for (const field of ['member_order', 'excluded_nodes'] as const) {
+    if (
+      group.kind === 'manual' ||
+      !group[field]?.length ||
+      (sourceChanged && !change.patch[field])
+    ) {
+      delete group[field];
+    }
+  }
+}
+
 async function nextRank(profileId: string): Promise<number> {
   const all = await listProxyGroups(profileId);
   if (all.length === 0) return RANK_STEP;
@@ -78,6 +101,7 @@ function ensureNoDialerProxyCycle(existingGroups: ProxyGroup[], proposed: ProxyG
  * Cascade a rename across the project's other resources so dangling
  * references can't survive. Rewrites:
  *   - other groups' `proxies[]` entries
+ *   - other groups' `member_order` preferences
  *   - other groups' `dialer-proxy` field
  *   - rules whose `policy` matched the old name
  *
@@ -97,6 +121,7 @@ function planCascadeRename(
   rulesToWrite: Rule[];
 } {
   const groupsToWrite: ProxyGroup[] = [];
+  const renames = new Map([[oldName, newName]]);
   for (const g of allGroups) {
     if (g.id === excludingId) continue;
     let next = g;
@@ -105,6 +130,13 @@ function planCascadeRename(
       const proxies = g.proxies.map((p) => (p === oldName ? newName : p));
       if (proxies.some((p, i) => p !== g.proxies![i])) {
         next = { ...next, proxies };
+        mutated = true;
+      }
+    }
+    if (g.member_order) {
+      const memberOrder = renameMemberPreferences(g.member_order, renames);
+      if (memberOrder !== g.member_order) {
+        next = { ...next, member_order: memberOrder };
         mutated = true;
       }
     }
@@ -188,6 +220,7 @@ export async function createProxyGroup(
     created_at: now,
     updated_at: now,
   } as ProxyGroup;
+  normalizeMemberPreferences(group);
 
   // Cycle check against everyone EXCEPT this group (it's brand new).
   const allGroups = await listProxyGroups(profileId);
@@ -201,7 +234,8 @@ export async function createProxyGroup(
 /**
  * Patch a proxy-group. `null` in a nullable optional field clears the field
  * (e.g., `notes: null` removes the note). A rename cascades to other
- * groups' proxies/dialer-proxy and to rule policies in one batch.
+ * groups' proxies/member_order/dialer-proxy and to rule policies in one batch.
+ * A stale `expectedPlanningVersion` is refused with 412 before anything else.
  */
 export async function patchProxyGroup(
   profileId: string,
@@ -210,7 +244,10 @@ export async function patchProxyGroup(
   expectedPlanningVersion?: number,
 ): Promise<ProxyGroup> {
   const validated = ProxyGroupUpdateSchema.parse(patch);
-  const planningVersion = expectedPlanningVersion ?? (await getConfigVersion());
+  const planningVersion = await getConfigVersion();
+  if (expectedPlanningVersion !== undefined && planningVersion !== expectedPlanningVersion) {
+    throw ProblemDetailsError.preconditionFailed('配置已被其他修改更新,请刷新后重试。');
+  }
   const current = await getProxyGroup(profileId, id);
   if (!current) {
     throw ProblemDetailsError.notFound(`proxy-group ${id} 不存在。`);
@@ -234,6 +271,8 @@ export async function patchProxyGroup(
       (next as Record<string, unknown>)[k] = v;
     }
   }
+
+  normalizeMemberPreferences(next, { previous: current, patch: validated });
 
   // Cycle check uses the patched form vs. every other group.
   const allGroups = await listProxyGroups(profileId);
@@ -368,13 +407,15 @@ export async function createProxyGroups(
   const built: ProxyGroup[] = parsed.map((p) => {
     const rank = p.rank ?? cursor;
     if (p.rank === undefined) cursor += RANK_STEP;
-    return {
+    const group = {
       ...p,
       id: generateProxyGroupId(),
       rank,
       created_at: now,
       updated_at: now,
     } as ProxyGroup;
+    normalizeMemberPreferences(group);
+    return group;
   });
 
   // Cycle check on combined final state: existing groups + the new batch.

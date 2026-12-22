@@ -125,6 +125,17 @@ interface SmartPoolSnapshot {
   interval: number;
 }
 
+/**
+ * A pool about to be deleted, including what the user customized on it. The
+ * extra fields are absent from events recorded before they existed.
+ */
+interface DeletedSmartPoolSnapshot extends SmartPoolSnapshot {
+  /** `null` = the pool had no exclude-filter; absent = unknown, use the default. */
+  excludeFilter?: string | null;
+  memberOrder?: string[];
+  excludedNodes?: string[];
+}
+
 /** update-smart-pool before-state; `excludeFilter` present iff that update backfilled it. */
 interface UpdateSmartPoolSnapshot extends SmartPoolSnapshot {
   excludeFilter?: string | null;
@@ -137,7 +148,7 @@ interface PoolChainSnapshot {
   chainName: string;
   backend: string;
   /** Present iff the pool is a smart (filter + auto-select) pool. */
-  smart?: SmartPoolSnapshot;
+  smart?: DeletedSmartPoolSnapshot;
 }
 
 /* ─── Validation helpers ────────────────────────────────────────────── */
@@ -217,8 +228,9 @@ function resolveSmartSpec(spec: z.infer<typeof SmartPoolSpec>): SmartPoolSnapsho
  * let the `url-test`/`fallback` type pick a live front at runtime. No node
  * names are stored, so a subscription refresh can't break the pool.
  */
-function smartPoolGroupInput(poolName: string, snap: SmartPoolSnapshot, backend: string) {
-  const excludeFilter = backendExcludeFilter([backend]);
+function smartPoolGroupInput(poolName: string, snap: DeletedSmartPoolSnapshot, backend: string) {
+  const excludeFilter =
+    snap.excludeFilter === undefined ? backendExcludeFilter([backend]) : snap.excludeFilter;
   return {
     kind: 'filter' as const,
     name: poolName,
@@ -226,9 +238,27 @@ function smartPoolGroupInput(poolName: string, snap: SmartPoolSnapshot, backend:
     'include-all-proxies': true,
     ...(snap.filter ? { filter: snap.filter } : {}),
     ...(excludeFilter ? { 'exclude-filter': excludeFilter } : {}),
+    ...(snap.memberOrder ? { member_order: snap.memberOrder } : {}),
+    ...(snap.excludedNodes ? { excluded_nodes: snap.excludedNodes } : {}),
     url: snap.testUrl,
     interval: snap.interval,
     notes: 'chained-proxy: smart fronts pool',
+  };
+}
+
+/** Snapshot a live pool for undo; undefined for manual pools. */
+function captureDeletedSmartPool(
+  pool: ProxyGroup | null | undefined,
+): DeletedSmartPoolSnapshot | undefined {
+  if (pool?.['include-all-proxies'] !== true) return undefined;
+  return {
+    strategy: pool.type === 'url-test' ? 'url-test' : 'fallback',
+    filter: pool.filter,
+    testUrl: pool.url ?? DEFAULT_TEST_URL,
+    interval: pool.interval ?? DEFAULT_INTERVAL,
+    excludeFilter: pool['exclude-filter'] ?? null,
+    ...(pool.member_order ? { memberOrder: pool.member_order } : {}),
+    ...(pool.excluded_nodes ? { excludedNodes: pool.excluded_nodes } : {}),
   };
 }
 
@@ -498,15 +528,7 @@ const deletePoolChain: OpHandler = async (ctx, raw) => {
   const poolMembers = poolGroup?.proxies ?? [];
   // Capture the smart spec (if any) so undo can rebuild a filter pool
   // faithfully rather than as an empty manual pool.
-  const smart: SmartPoolSnapshot | undefined =
-    poolGroup?.['include-all-proxies'] === true
-      ? {
-          strategy: poolGroup.type === 'url-test' ? 'url-test' : 'fallback',
-          filter: poolGroup.filter,
-          testUrl: poolGroup.url ?? DEFAULT_TEST_URL,
-          interval: poolGroup.interval ?? DEFAULT_INTERVAL,
-        }
-      : undefined;
+  const smart = captureDeletedSmartPool(poolGroup);
 
   // Pre-validate together: if either is referenced by something outside the
   // chained-proxy bundle, refuse the whole teardown.
@@ -584,6 +606,9 @@ const inverseClearChain: InverseHandler = async (ctx, event) => {
 const inverseCreatePoolChain: InverseHandler = async (ctx, event) => {
   const after = event.after as PoolChainSnapshot | undefined;
   if (!after) throw ProblemDetailsError.unprocessable('Missing after-state.');
+  // Redo must restore the pool as it is now, not as it was first created.
+  const livePool = await getProxyGroupByName(ctx.profileId, after.poolName);
+  const smart = captureDeletedSmartPool(livePool) ?? after.smart;
   await deleteProxyGroupsByName(
     ctx.profileId,
     [after.chainName, after.poolName],
@@ -597,7 +622,7 @@ const inverseCreatePoolChain: InverseHandler = async (ctx, event) => {
       {
         action: 'delete-pool-chain',
         target: { kind: 'proxy-group', name: after.chainName },
-        before: after,
+        before: { ...after, smart },
       },
     ],
   };

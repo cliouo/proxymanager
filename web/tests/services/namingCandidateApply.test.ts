@@ -215,4 +215,32 @@ describe('atomic naming + profile migration orchestration', () => {
     })).rejects.toMatchObject({ problem: { status: 403 } });
     expect(db.commits).toBe(0);
   });
+
+  it.each([[-1, true], [0, true], [1, false]])('commits an undo snapshot at the 64 KB limit %+d: %s', async (delta, ok) => {
+    const customize = (padding: number) => {
+      const [patch] = db.patches;
+      patch.groups[0].before.excluded_nodes = ['n'.repeat(100), 'x'.repeat(padding)];
+      patch.groups[0].after.excluded_nodes = ['HK 01'];
+      db.groups.set(patch.profileId, [patch.groups[0].before]);
+    };
+    // Measure the snapshot once, then pad it to the exact limit.
+    customize(1);
+    await apply();
+    const used = JSON.stringify(db.history).length;
+    db.history = null; db.version = 7; db.commits = 0; db.entity.operators = [];
+    for (const patch of db.patches) { db.groups.set(patch.profileId, [patch.groups[0].before]); db.rules.set(patch.profileId, [patch.rules[0].before]); }
+    customize(1 + 64 * 1024 - used + delta);
+    const before = snapshot();
+    if (ok) {
+      await apply();
+      expect(db.commits).toBe(1);
+      expect(JSON.stringify(db.history)).toHaveLength(64 * 1024 + delta);
+      await rollbackNamingPlan('subscription', ID, { audit, expectedVersion: 8 });
+      expect(db.groups.get(P1)?.[0].excluded_nodes?.[0]).toBe('n'.repeat(100));
+    } else {
+      await expect(apply()).rejects.toMatchObject({ problem: { status: 422, detail: expect.stringContaining('1 个策略组带有自定义排序或排除列表') } });
+      expect(db.commits).toBe(0);
+      expect(snapshot()).toBe(before);
+    }
+  });
 });

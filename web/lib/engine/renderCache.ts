@@ -98,6 +98,8 @@ export interface RenderProfileOptions {
   recordFetchHealth?: boolean;
   /** Optional route-injected defer callback for advisory post-response work. */
   defer?: DeferFn;
+  /** See ResolveOptions.materializeDynamicGroups; only the .conf export passes false. */
+  materializeDynamicGroups?: boolean;
   missingBaseError?: () => ProblemDetailsError;
 }
 
@@ -427,6 +429,7 @@ async function renderProfileSnapshot(
       // Keep the existing source failure policy and final-config validation.
       ignoreFailedSubs: false,
       noCache: opts.noCache,
+      materializeDynamicGroups: opts.materializeDynamicGroups,
       // P-FFP v1: health is recorded only by real serving attempts; preview/
       // preflight callers disable it at this boundary.
       recordFetchHealth: opts.recordFetchHealth !== false,

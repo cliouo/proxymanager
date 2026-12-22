@@ -126,6 +126,9 @@ vi.mock('@/ui/features/groups/data', () => ({
     patch: (...args: unknown[]) => groupPatchMock(...args),
     remove: vi.fn().mockResolvedValue({}),
   },
+  patchGroup: (profileId: string, group: { id: string }, patch: unknown) =>
+    groupPatchMock(profileId, group.id, patch),
+  GroupConflictError: class extends Error {},
   templateApi: {
     create: vi.fn().mockResolvedValue({}),
     patch: vi.fn().mockResolvedValue({}),

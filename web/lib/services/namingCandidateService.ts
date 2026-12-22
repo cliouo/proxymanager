@@ -134,7 +134,8 @@ export async function loadNamingCandidateContext(type: 'subscription' | 'collect
           boundSourceKeys = collection ? enabledCollectionMemberSubs(collection, subscriptions).map((s) => s.name) : [];
         }
         return { id: group.id, name: group.name,
-          values: mergeWithTemplate(group, templates.find((t) => t.id === group.template_id)), boundSourceKeys };
+          values: mergeWithTemplate(group, templates.find((t) => t.id === group.template_id)), boundSourceKeys,
+          preferences: { member_order: group.member_order, excluded_nodes: group.excluded_nodes } };
       });
       const baseNodes = input.baseNodes.map((node) => nodeOf(node, false));
       return { id: input.profile.id, name: input.profile.name, groups, rules: input.rules,
@@ -153,14 +154,19 @@ export async function loadNamingCandidateContext(type: 'subscription' | 'collect
       const groups = input.groups.flatMap((before) => {
         const refs = candidate.references.filter((r) => r.profileId === input.profile.id && r.owner === before.id && r.after);
         const migration = candidate.groups.find((g) => g.profileId === input.profile.id && g.groupId === before.id)?.migration;
-        if (!refs.length && !migration) return [];
+        const preferences = candidate.preferenceMigrations?.find((p) => p.profileId === input.profile.id && p.groupId === before.id);
+        if (!refs.length && !migration && !preferences) return [];
         let after = { ...before };
+        // One simultaneous rename: 01→02 and 02→03 must not cascade.
+        const members = new Map(refs.filter((r) => r.kind === 'manual').map((r) => [r.before, r.after!]));
+        if (members.size) after = { ...after, proxies: (after.proxies ?? []).map((n) => members.get(n) ?? n) };
         for (const ref of refs) {
-          if (ref.kind === 'manual') after = { ...after, proxies: (after.proxies ?? []).map((n) => n === ref.before ? ref.after! : n) };
           if (ref.kind === 'dialer') after = { ...after, 'dialer-proxy': ref.after };
           if (ref.kind === 'fallback') after = { ...after, 'empty-fallback': ref.after };
         }
         if (migration) after = { ...after, filter: migration.filter };
+        if (preferences?.member_order) after = { ...after, member_order: preferences.member_order };
+        if (preferences?.excluded_nodes) after = { ...after, excluded_nodes: preferences.excluded_nodes };
         return [{ before, after: { ...after, updated_at: Math.floor(Date.now() / 1000) } }];
       });
       const rules = input.rules.flatMap((before) => {
@@ -230,7 +236,7 @@ export function publicNamingCandidate(candidate: NamingCandidate): NamingCandida
     ...(g.error ? { error: safeSampleName(g.error) } : {}),
     ...(g.migration ? { migration: { ...g.migration, filter: redactSensitiveText(g.migration.filter).slice(0, 512) } } : {}),
   });
-  return { ...candidate,
+  return { ...candidate, preferenceMigrations: undefined,
     references: candidate.references.map((r) => ({ ...r,
       owner: r.owner.startsWith('node:') || r.owner.startsWith('base:') ? 'node' : r.owner })),
     warnings: candidate.warnings.map((w) => redactSensitiveText(w).slice(0, 256)),

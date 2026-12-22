@@ -6,7 +6,7 @@ import {
   getProxyGroup,
   patchProxyGroup,
 } from '@/lib/services/proxyGroupService';
-import { ProxyGroupUpdateSchema } from '@/schemas/proxyGroup';
+import { ProxyGroupPatchRequestSchema } from '@/schemas/proxyGroup';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,8 +26,8 @@ export const PATCH = withProblemDetails(async (request: Request, ctx: Ctx) => {
   const raw = await request.json().catch(() => {
     throw ProblemDetailsError.badRequest('Request body must be valid JSON.');
   });
-  const patch = ProxyGroupUpdateSchema.parse(raw);
-  const updated = await patchProxyGroup(profileId, id, patch);
+  const { expectedVersion, ...patch } = ProxyGroupPatchRequestSchema.parse(raw);
+  const updated = await patchProxyGroup(profileId, id, patch, expectedVersion);
   return Response.json({ data: updated });
 });
 

@@ -1,7 +1,7 @@
 import { parse, stringify } from 'yaml';
 import { validateFinalRenderedConfig } from '@/lib/engine/resolve';
 import { ProblemDetailsError } from '@/lib/http/problem';
-import { matchFilter } from '@/lib/proxies/filterMatch';
+import { adapterTypeName, resolveGroupMembers } from '@/lib/proxies/groupMembers';
 
 type YamlMap = Record<string, unknown>;
 
@@ -15,26 +15,14 @@ function stringMembers(value: unknown): string[] {
     : [];
 }
 
-function adapterType(type: string): string {
-  switch (type) {
-    case 'ss':
-      return 'shadowsocks';
-    case 'ssr':
-      return 'shadowsocksr';
-    case 'select':
-      return 'selector';
-    default:
-      return type.toLowerCase().replaceAll('-', '');
-  }
-}
-
 /**
  * Expands Mihomo's dynamic `include-all-proxies` groups into explicit members.
  *
  * Some clients, including Shadowrocket, retain the group type but do not
  * populate its members.  This is a delivery-only transformation: the stored
  * profile keeps its dynamic filters and each download is matched against the
- * current injected proxy list.
+ * current injected proxy list. Managed groups already arrive expanded by the
+ * render engine; this stays as an idempotent layer for what remains dynamic.
  */
 export function materializeDynamicProxyGroups(content: string): string {
   const groupNames: string[] = [];
@@ -53,17 +41,10 @@ export function materializeDynamicProxyGroups(content: string): string {
     const nodeNames = proxies.flatMap((proxy) =>
       isYamlMap(proxy) && typeof proxy.name === 'string' ? [proxy.name] : [],
     );
-    const memberTypes = new Map<string, string>([
-      ['DIRECT', 'direct'],
-      ['REJECT', 'reject'],
-      ['REJECT-DROP', 'rejectdrop'],
-      ['COMPATIBLE', 'compatible'],
-      ['PASS', 'pass'],
-      ['PASS-RULE', 'passrule'],
-    ]);
+    const memberTypes = new Map<string, string>();
     for (const member of [...proxies, ...document['proxy-groups']]) {
       if (isYamlMap(member) && typeof member.name === 'string' && typeof member.type === 'string') {
-        memberTypes.set(member.name, adapterType(member.type));
+        memberTypes.set(member.name, adapterTypeName(member.type));
       }
     }
     let changed = false;
@@ -80,34 +61,22 @@ export function materializeDynamicProxyGroups(content: string): string {
       )
         continue;
 
-      const filter = typeof group.filter === 'string' ? group.filter : undefined;
-      const excludeFilter =
-        typeof group['exclude-filter'] === 'string' ? group['exclude-filter'] : undefined;
-      const { matched, error } = matchFilter(nodeNames, filter, excludeFilter);
-      if (error) {
-        throw new Error(
-          `无法展开策略组 ${typeof group.name === 'string' ? group.name : '(unnamed)'}: ${error}`,
-        );
-      }
-
-      const explicit = matchFilter(stringMembers(group.proxies), undefined, excludeFilter);
-      if (explicit.error) throw new Error(explicit.error);
-
-      const excludedTypes = new Set(
-        typeof group['exclude-type'] === 'string'
-          ? group['exclude-type'].toLowerCase().split('|')
-          : [],
-      );
-      const members = [...new Set([...explicit.matched, ...matched])].filter(
-        (name) => !excludedTypes.has(memberTypes.get(name) ?? ''),
-      );
-      if (members.length === 0) {
-        if (typeof group['empty-fallback'] === 'string') {
-          members.push(group['empty-fallback']);
-        } else {
-          continue;
-        }
-      }
+      const optionalString = (field: string) =>
+        typeof group[field] === 'string' ? (group[field] as string) : undefined;
+      const { members, emptied } = resolveGroupMembers({
+        group: {
+          proxies: stringMembers(group.proxies),
+          filter: optionalString('filter'),
+          'exclude-filter': optionalString('exclude-filter'),
+          'exclude-type': optionalString('exclude-type'),
+          'empty-fallback': optionalString('empty-fallback'),
+        },
+        source: 'auto',
+        nodeNames,
+        adapterTypes: memberTypes,
+      });
+      // Left dynamic, the final validator rejects the missing empty-fallback.
+      if (emptied && optionalString('empty-fallback') === undefined) continue;
       group.proxies = members;
       delete group['include-all-proxies'];
       delete group['include-all'];
