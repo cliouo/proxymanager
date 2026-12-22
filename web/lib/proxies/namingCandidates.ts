@@ -1,4 +1,5 @@
 import { matchFilter } from './filterMatch';
+import { adapterTypeName, BUILTIN_ADAPTER_TYPES, renameMemberPreferences } from './groupMembers';
 import { defaultTemplateFor, formatNodeName, formatRate, LINE_TAGS, recognizeName, type NodeRecognitionFacts } from './naming';
 import { REGIONS, regionByCode } from './regions';
 
@@ -21,6 +22,13 @@ export interface CandidateGroup {
   name: string;
   values: Record<string, unknown>;
   boundSourceKeys?: string[];
+  /** Soft member preferences: migrated best-effort, never a blocking reference. */
+  preferences?: MemberPreferences;
+}
+
+export interface MemberPreferences {
+  member_order?: string[];
+  excluded_nodes?: string[];
 }
 
 export interface CandidateProfile {
@@ -55,6 +63,12 @@ export interface CandidateReference {
   blocked: boolean;
 }
 
+/** Rewritten soft preferences of one group (server-side only, not published). */
+export interface CandidatePreferenceMigration extends MemberPreferences {
+  profileId: string;
+  groupId: string;
+}
+
 export interface NamingCandidate {
   id: string;
   title: string;
@@ -63,17 +77,13 @@ export interface NamingCandidate {
   groups: CandidateGroupImpact[];
   emptiedGroups: CandidateGroupImpact[];
   references: CandidateReference[];
+  preferenceMigrations?: CandidatePreferenceMigration[];
   warnings: string[];
   blocked: boolean;
 }
 
 const strings = (value: unknown): string[] => Array.isArray(value)
   ? value.filter((v): v is string => typeof v === 'string') : [];
-
-function adapterType(type: string): string {
-  return ({ ss: 'shadowsocks', ssr: 'shadowsocksr' } as Record<string, string>)[type]
-    ?? type.toLowerCase().replaceAll('-', '');
-}
 
 export function groupNodeMembers(group: CandidateGroup, nodes: CandidateNode[], filter?: string) {
   const v = group.values;
@@ -88,9 +98,8 @@ export function groupNodeMembers(group: CandidateGroup, nodes: CandidateNode[], 
     undefined, excludeFilter);
   const excluded = new Set((typeof v['exclude-type'] === 'string' ? v['exclude-type'].split('|') : strings(v['exclude-type'])).map((t) => t.toLowerCase()));
   const memberTypes = new Map([
-    ['DIRECT', 'direct'], ['REJECT', 'reject'], ['REJECT-DROP', 'rejectdrop'], ['COMPATIBLE', 'compatible'],
-    ['PASS', 'pass'], ['PASS-RULE', 'passrule'],
-    ...nodes.map((n): [string, string] => [n.name, adapterType(n.type)]),
+    ...BUILTIN_ADAPTER_TYPES,
+    ...nodes.map((n): [string, string] => [n.name, adapterTypeName(n.type)]),
   ]);
   const members = new Set([...explicit.matched, ...matched.matched].filter((name) => !excluded.has(memberTypes.get(name) ?? '')));
   const selectedNodes = nodes.filter((node) => members.has(node.name));
@@ -292,6 +301,23 @@ function migratedSelector(group: CandidateGroup, before: CandidateNode[], after:
   }
 }
 
+/**
+ * Migrate a soft preference list with one simultaneous rename. Entries without
+ * a unique successor stay as offline records — unless the new names hand that
+ * exact name to a different node, which the record must not capture.
+ */
+function migratePreferences(
+  names: readonly string[],
+  mapping: ReadonlyMap<string, string | undefined>,
+): string[] {
+  const taken = new Set(mapping.values());
+  const renames = new Map([...mapping].filter((entry): entry is [string, string] => entry[1] !== undefined));
+  return renameMemberPreferences(
+    names.filter((name) => !(mapping.has(name) && mapping.get(name) === undefined && taken.has(name))),
+    renames,
+  );
+}
+
 export function analyzeNamingCandidate(
   template: { id: string; title: string; template: string },
   profiles: CandidateProfile[],
@@ -299,6 +325,7 @@ export function analyzeNamingCandidate(
 ): NamingCandidate {
   const groups: CandidateGroupImpact[] = [];
   const references: CandidateReference[] = [];
+  const preferenceMigrations: CandidatePreferenceMigration[] = [];
   const warnings: string[] = [];
   for (const profile of profiles) {
     const scoped = profile.before.filter((n) => n.scoped);
@@ -329,6 +356,15 @@ export function analyzeNamingCandidate(
         blocked: after === undefined || !writable });
     };
     for (const group of profile.groups) {
+      const preferences: MemberPreferences = {};
+      for (const field of ['member_order', 'excluded_nodes'] as const) {
+        const current = group.preferences?.[field];
+        const next = current && migratePreferences(current, mapping);
+        if (next && next.join('\0') !== current.join('\0')) preferences[field] = next;
+      }
+      if (preferences.member_order || preferences.excluded_nodes) {
+        preferenceMigrations.push({ profileId: profile.id, groupId: group.id, ...preferences });
+      }
       if (!group.boundSourceKeys) for (const name of strings(group.values.proxies)) ref('manual', group.id, name);
       if (typeof group.values['empty-fallback'] === 'string') ref('fallback', group.id, group.values['empty-fallback']);
       if (typeof group.values['dialer-proxy'] === 'string') ref('dialer', group.id, group.values['dialer-proxy']);
@@ -366,7 +402,7 @@ export function analyzeNamingCandidate(
   }
   if (references.some((r) => r.blocked)) warnings.push('存在非一对一或只读来源的精确节点引用；请先修复引用，不能自动应用。');
   return { ...template, sample: sample.slice(0, 20), groups,
-    emptiedGroups: groups.filter((g) => g.emptied), references,
+    emptiedGroups: groups.filter((g) => g.emptied), references, preferenceMigrations,
     warnings: [...new Set(warnings)], blocked: references.some((r) => r.blocked) || groups.some((g) => !!g.error) };
 }
 

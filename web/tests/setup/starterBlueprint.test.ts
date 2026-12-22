@@ -85,7 +85,8 @@ describe('starter blueprint', () => {
 
     expect(final.rules).toEqual(['MATCH,默认']);
     expect(final['proxy-groups']).toEqual([
-      expect.objectContaining({ name: '自动选择', 'empty-fallback': 'DIRECT' }),
+      // No nodes yet: the expansion lands on the configured empty-fallback.
+      expect.objectContaining({ name: '自动选择', proxies: ['DIRECT'] }),
       expect.objectContaining({ name: '默认', proxies: ['自动选择', 'DIRECT'] }),
     ]);
     expect(rendered.unmatchedAnchors).toEqual([]);

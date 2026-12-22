@@ -23,7 +23,7 @@ import { groupTypeMeta, useLineColors } from '@/ui/viz/lines';
 import { useSelectedGroupId, useWorkspace } from './context';
 import { reorderGroups } from './data';
 import { hasUnsavedEdits } from './guard';
-import { lockX } from './members';
+import { lockX } from './bits';
 import { bucketBySection, memberSummary, type Bucket } from './model';
 
 const Row = memo(function Row({

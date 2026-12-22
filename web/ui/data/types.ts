@@ -152,6 +152,8 @@ export interface PreviewData {
   node_names?: string[];
   nodes_by_sub?: Record<string, string[]>;
   node_types?: Record<string, string>;
+  /** External proxy-providers exist; their members are unknown to the server. */
+  has_proxy_providers?: boolean;
   collisions?: Collision[];
   subscriptions?: SnapshotSubStatus[];
   warnings: string[];

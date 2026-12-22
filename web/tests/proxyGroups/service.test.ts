@@ -300,6 +300,60 @@ describe('proxyGroupService — patch + rename cascade', () => {
   });
 });
 
+describe('proxyGroupService — member preferences', () => {
+  const S1 = '66666666-6666-4666-8666-666666666666';
+  const S2 = '77777777-7777-4777-8777-777777777777';
+  const stored = (id: string) => bucket(`proxy-groups:${PID}`).get(id) as ProxyGroup;
+  const prefs = { member_order: ['old', 'n1'], excluded_nodes: ['n2'] };
+
+  it('cascades a group rename into member_order', async () => {
+    const target = seedGroup({ name: 'old', proxies: ['DIRECT'] });
+    const other = seedGroup({ name: 'user', kind: 'all', proxies: ['old'], 'include-all-proxies': true, ...prefs });
+    await svc.patchProxyGroup(PID, target.id, { name: 'new' });
+    expect(stored(other.id)).toMatchObject({ proxies: ['new'], member_order: ['new', 'n1'], excluded_nodes: ['n2'] });
+  });
+
+  it('clears both lists when switching to manual', async () => {
+    const g = seedGroup({ kind: 'all', 'include-all-proxies': true, ...prefs });
+    const next = await svc.patchProxyGroup(PID, g.id, { kind: 'manual', proxies: ['DIRECT'], 'include-all-proxies': false });
+    expect(next).not.toHaveProperty('member_order');
+    expect(next).not.toHaveProperty('excluded_nodes');
+  });
+
+  it('clears both lists on a source change unless new ones come with it', async () => {
+    const bound = { kind: 'single-sub' as const, bound_subscription_id: S1, ...prefs };
+    const a = await svc.patchProxyGroup(PID, seedGroup({ name: 'a', ...bound }).id, { bound_subscription_id: S2 });
+    expect(a).not.toHaveProperty('member_order');
+    const b = await svc.patchProxyGroup(PID, seedGroup({ name: 'b', ...bound }).id, {
+      bound_subscription_id: S2,
+      member_order: ['x'],
+    });
+    expect(b.member_order).toEqual(['x']);
+    expect(b).not.toHaveProperty('excluded_nodes');
+    const c = await svc.patchProxyGroup(PID, seedGroup({ name: 'c', ...bound }).id, { notes: 'n' });
+    expect(c).toMatchObject(prefs);
+  });
+
+  it('refuses a stale expectedVersion through the route with 412 and writes nothing', async () => {
+    counters.set('config:version', 5);
+    const g = seedGroup({ proxies: ['DIRECT'] });
+    const { PATCH } = await import('@/app/api/v1/proxy-groups/[id]/route');
+    const send = (expectedVersion: number) =>
+      PATCH(
+        new Request(`https://pm.test/api/v1/proxy-groups/${g.id}?profileId=${PID}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ notes: 'edited', expectedVersion }),
+        }),
+        { params: Promise.resolve({ id: g.id }) } as never,
+      );
+    expect((await send(4)).status).toBe(412);
+    expect(stored(g.id).notes).toBeUndefined();
+    expect((await send(5)).status).toBe(200);
+    expect(stored(g.id).notes).toBe('edited');
+    expect(stored(g.id)).not.toHaveProperty('expectedVersion');
+  });
+});
+
 describe('proxyGroupService — atomic filter repair', () => {
   it('submits every repair through one preflight and one version bump', async () => {
     const us = seedGroup({ name: '美国', filter: String.raw`(?i)\bUS\b` });

@@ -895,6 +895,8 @@ rules:
   - MATCH,DIRECT
 `;
 
+const BASE_NO_NODES = '# === PROXY-GROUPS ===\nrules:\n  - MATCH,DIRECT\n';
+
 function makeGroup(over: Partial<ProxyGroup>): ProxyGroup {
   const now = 1_700_000_000;
   return {
@@ -1133,8 +1135,16 @@ rules:
     expect(result.proxyGroupCount).toBe(1);
     const clone = doc.proxies.find((p) => p.name === 'chain:pool-to-B');
     expect(clone?.['dialer-proxy']).toBe('pool:B');
-    // The pool's exclude-filter drops the clone so include-all can't loop it back.
-    const poolGroup = doc['proxy-groups'].find((g) => g.name === 'pool:B');
+    // Expanded: the clone never enters its own pool; nothing matched → REJECT.
+    expect(doc['proxy-groups'].find((g) => g.name === 'pool:B')?.proxies).toEqual(['REJECT']);
+
+    // Kept dynamic, the exclude-filter drops the clone so include-all can't loop it back.
+    const native = await resolveConfig(base, [], [], [pool, wrap], [], {
+      materializeDynamicGroups: false,
+    });
+    const poolGroup = (parse(native.content) as typeof doc)['proxy-groups'].find(
+      (g) => g.name === 'pool:B',
+    );
     expect(poolGroup?.['exclude-filter']).toBe('foo`bar`^chain:pool-to-B$');
     expect(poolGroup?.['empty-fallback']).toBe('REJECT');
   });
@@ -1173,7 +1183,14 @@ rules:
       'dialer-proxy': 'front',
       rank: 30,
     });
-    const result = await resolveConfig(base, [], [], [all, front, wrap], [], {});
+    const expanded = await resolveConfig(base, [], [], [all, front, wrap], [], {});
+    expect(
+      (parse(expanded.content) as { 'proxy-groups': unknown[] })['proxy-groups'][0],
+    ).toMatchObject({ name: '默认', proxies: ['B'] });
+
+    const result = await resolveConfig(base, [], [], [all, front, wrap], [], {
+      materializeDynamicGroups: false,
+    });
 
     const doc = parse(result.content) as {
       proxies: Array<Record<string, unknown>>;
@@ -1224,7 +1241,19 @@ rules:
       'dialer-proxy': 'front',
       rank: 40,
     });
-    const result = await resolveConfig(base, [], [], [front, picked, other, wrap], [], {});
+    const expanded = await resolveConfig(base, [], [], [front, picked, other, wrap], [], {});
+    const members = Object.fromEntries(
+      (
+        parse(expanded.content) as { 'proxy-groups': Array<{ name: string; proxies: string[] }> }
+      )['proxy-groups'].map((g) => [g.name, g.proxies]),
+    );
+    // Listed once, in the user's position; groups that did not list it never get it.
+    expect(members['ebay-static']).toEqual(['DIRECT', 'chain:to-B', 'B']);
+    expect(members['默认']).toEqual(['B']);
+
+    const result = await resolveConfig(base, [], [], [front, picked, other, wrap], [], {
+      materializeDynamicGroups: false,
+    });
 
     const doc = parse(result.content) as { 'proxy-groups': Array<Record<string, unknown>> };
     const pickedGroup = doc['proxy-groups'].find((g) => g.name === 'ebay-static');
@@ -1622,9 +1651,8 @@ rules:
     expect(result.content).toMatch(/name: asia-scope[^]*proxies:[^]*HK-01[^]*HK-02[^]*JP-01/);
   });
 
-  it('non-bound presets (filter / manual / all) render their fields verbatim', async () => {
-    // kind only labels the form intent — these groups render their explicit
-    // fields verbatim, no special resolve-time transformation.
+  it('non-bound presets (filter / manual / all) render their fields verbatim when kept dynamic', async () => {
+    // kind only labels the form intent — it never changes the emitted fields.
     const g = makeGroup({
       name: 'HK',
       kind: 'filter',
@@ -1634,7 +1662,9 @@ rules:
       url: 'http://probe',
       interval: 600,
     });
-    const result = await resolveConfig(BASE_WITH_MARKER, [], [], [g], [], {});
+    const result = await resolveConfig(BASE_WITH_MARKER, [], [], [g], [], {
+      materializeDynamicGroups: false,
+    });
     expect(result.content).toContain('filter: ^香港|HK');
     expect(result.content).toContain('include-all-proxies: true');
   });
@@ -1656,16 +1686,24 @@ rules:
       'expected-status': '200',
       icon: 'https://example/i.png',
     });
+    const native = await resolveConfig(BASE_WITH_MARKER, [], [], [g], [], {
+      materializeDynamicGroups: false,
+    });
+    expect(native.content).toContain('filter: HK');
+    expect(native.content).toContain('exclude-filter: expire');
+    expect(native.content).toContain('exclude-type:');
+    expect(native.content).toContain('include-all-proxies: true');
+
     const result = await resolveConfig(BASE_WITH_MARKER, [], [], [g], [], {});
-    expect(result.content).toContain('name: full');
-    expect(result.content).toContain('type: load-balance');
-    expect(result.content).toContain('filter: HK');
-    expect(result.content).toContain('exclude-filter: expire');
-    expect(result.content).toContain('exclude-type:');
-    expect(result.content).toContain('include-all-proxies: true');
-    expect(result.content).toContain('disable-udp: true');
-    expect(result.content).toContain('strategy: round-robin');
-    expect(result.content).toContain('expected-status:');
+    for (const { content } of [native, result]) {
+      expect(content).toContain('name: full');
+      expect(content).toContain('type: load-balance');
+      expect(content).toContain('disable-udp: true');
+      expect(content).toContain('strategy: round-robin');
+      expect(content).toContain('expected-status:');
+    }
+    // Member-source fields are consumed by the expansion.
+    expect(result.content).not.toMatch(/filter:|exclude-type:|include-all/);
   });
 });
 
@@ -2211,7 +2249,7 @@ describe('resolveConfig — render must always be mihomo-loadable', () => {
     );
   });
 
-  it('P0-2: an include-all group with no explicit proxies is left untouched (has a member source)', async () => {
+  it('P0-2: an include-all group with no nodes falls back to REJECT, never COMPATIBLE', async () => {
     const g = makeGroup({
       name: '全部',
       type: 'url-test',
@@ -2221,7 +2259,13 @@ describe('resolveConfig — render must always be mihomo-loadable', () => {
       interval: 300,
       rank: 10,
     });
-    const result = await resolveConfig(BASE_WITH_MARKER, [], [], [g], [], {});
+    const expanded = await resolveConfig(BASE_NO_NODES, [], [], [g], [], {});
+    expect(
+      (parse(expanded.content) as { 'proxy-groups': unknown[] })['proxy-groups'][0],
+    ).toMatchObject({ proxies: ['REJECT'] });
+    const result = await resolveConfig(BASE_NO_NODES, [], [], [g], [], {
+      materializeDynamicGroups: false,
+    });
     const parsed = parse(result.content) as {
       'proxy-groups': Array<{ name: string; 'empty-fallback'?: string }>;
     };
@@ -2238,7 +2282,13 @@ describe('resolveConfig — render must always be mihomo-loadable', () => {
       'include-all-proxies': true,
       'empty-fallback': 'DIRECT',
     });
-    const result = await resolveConfig(BASE_WITH_MARKER, [], [], [g], [], {});
+    const expanded = await resolveConfig(BASE_NO_NODES, [], [], [g], [], {});
+    expect(
+      (parse(expanded.content) as { 'proxy-groups': unknown[] })['proxy-groups'][0],
+    ).toMatchObject({ proxies: ['DIRECT'] });
+    const result = await resolveConfig(BASE_NO_NODES, [], [], [g], [], {
+      materializeDynamicGroups: false,
+    });
     const parsed = parse(result.content) as {
       'proxy-groups': Array<{ name: string; 'empty-fallback'?: string }>;
     };

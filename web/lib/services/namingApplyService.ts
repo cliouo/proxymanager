@@ -713,7 +713,14 @@ export async function applyNamingPlan(
   if (profileChanges.length) priorState.profileChanges = profileChanges;
   const historyValue = safeJsonStringify(priorState);
   if ((options.migrateGroups || groupingContext) && historyValue.length > MAX_NAMING_HISTORY_BYTES) {
-    throw ProblemDetailsError.unprocessable('命名与引用迁移快照过大，无法安全保留撤销记录，请先缩小迁移范围。');
+    // Never commit a migration that cannot be undone. Long soft preference
+    // lists are the usual cause, and the one the user can shrink directly.
+    const customized = profileChanges.flatMap((change) => change.groups)
+      .filter(({ before }) => (before.member_order?.length ?? 0) + (before.excluded_nodes?.length ?? 0) > 0).length;
+    throw ProblemDetailsError.unprocessable(
+      `命名与引用迁移快照超过 ${MAX_NAMING_HISTORY_BYTES / 1024} KB，无法安全保留撤销记录，请先缩小迁移范围。${
+        customized ? `其中 ${customized} 个策略组带有自定义排序或排除列表，恢复默认顺序或清理失效记录可以缩小快照。` : ''}`,
+    );
   }
   const mode = priorOp ? 'replaced' : 'added';
   const audit = buildNamingAudit({

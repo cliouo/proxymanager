@@ -30,6 +30,8 @@ export interface ProxyGroupSummary {
 export interface StructuredBase {
   proxies: ProxySummary[];
   proxyGroups: ProxyGroupSummary[];
+  /** The document declares external `proxy-providers`. */
+  hasProxyProviders: boolean;
 }
 
 export function extractStructured(content: string): StructuredBase {
@@ -40,6 +42,7 @@ export function extractStructured(content: string): StructuredBase {
   return {
     proxies: extractProxies(doc),
     proxyGroups: extractProxyGroups(doc),
+    hasProxyProviders: hasEntries(doc.get('proxy-providers', true)),
   };
 }
 
@@ -84,6 +87,10 @@ function extractProxyGroups(doc: Document): ProxyGroupSummary[] {
     });
   }
   return out;
+}
+
+function hasEntries(node: unknown): boolean {
+  return isMap(node) && node.items.length > 0;
 }
 
 function scalarString(node: unknown): string | undefined {

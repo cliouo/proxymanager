@@ -6,7 +6,7 @@ import { fetchGroupBook, type GroupBook } from '@/ui/data/books';
 import { keys, refreshProfile, refreshShared, usePools, usePreview, useSources } from '@/ui/data/hooks';
 import { getQueryData, invalidate, setQueryData, useQuery } from '@/ui/data/query';
 import type { Profile, ProxyGroup, ProxyGroupTemplate, SubscriptionAdminView } from '@/ui/data/types';
-import { profileSourceIds, type CatalogLike } from './model';
+import { profileSourceIds, sameDraft, toDraft, type CatalogLike } from './model';
 
 /* ─── versioned group list ───────────────────────────────────────────── */
 
@@ -47,6 +47,41 @@ export const groupApi = {
     api.patch<ProxyGroup>(`/proxy-groups/${id}`, body, { profileId }),
   remove: (profileId: string, id: string) => api.del(`/proxy-groups/${id}`, { profileId }),
 };
+
+/** The group was changed elsewhere after the form was filled in. */
+export class GroupConflictError extends Error {
+  constructor() {
+    super('这个策略组刚刚在别处被修改过，请确认后再保存');
+    this.name = 'GroupConflictError';
+  }
+}
+
+/**
+ * Save an edit against the version it was based on. The version is global, so
+ * a 412 is retried once when this group itself is untouched; otherwise the
+ * fresh list is shown and the caller decides.
+ */
+export async function patchGroup(
+  profileId: string,
+  group: ProxyGroup,
+  patch: Record<string, unknown>,
+): Promise<ProxyGroup> {
+  const key = bookKey(profileId);
+  const version = getQueryData<GroupBook>(key)?.version;
+  try {
+    return await groupApi.patch(profileId, group.id, {
+      ...patch,
+      ...(version ? { expectedVersion: version } : {}),
+    });
+  } catch (error) {
+    if (!(error instanceof ApiError) || error.status !== 412) throw error;
+    const fresh = await fetchBook(profileId);
+    const current = fresh.groups.find((g) => g.id === group.id);
+    setQueryData<GroupBook>(key, fresh);
+    if (!current || !sameDraft(toDraft(current), toDraft(group))) throw new GroupConflictError();
+    return groupApi.patch(profileId, group.id, { ...patch, expectedVersion: fresh.version });
+  }
+}
 
 /**
  * Persist a new order. Optimistic: the list shows it immediately; a stale
@@ -104,6 +139,8 @@ export interface NodeCatalog extends CatalogLike {
   loading: boolean;
   /** The final config failed to render; node data is unavailable. */
   error: unknown;
+  /** Node data is shown but its latest refresh failed, so it may be outdated. */
+  outdated: boolean;
   sources: SubscriptionAdminView[] | undefined;
   subsById: Map<string, SubscriptionAdminView>;
   /** Subscriptions feeding this profile (null while loading). */
@@ -120,8 +157,10 @@ export function useNodeCatalog(profile: Profile): NodeCatalog {
       names: preview.data?.node_names ?? null,
       bySub: preview.data?.nodes_by_sub ?? null,
       types,
+      hasProviders: preview.data?.has_proxy_providers,
       loading: preview.isLoading,
       error: preview.data ? null : preview.error,
+      outdated: !!preview.data && !!preview.error,
       sources: sources.data,
       subsById: new Map((sources.data ?? []).map((s) => [s.id, s])),
       profileSubIds: profileSourceIds(profile, sources.data, pools.data),

@@ -28,6 +28,14 @@ describe('generateOpenApiDocument', () => {
     expect(schemas.RuleReplace).toBeDefined();
   });
 
+  it('documents the single-group PATCH with member preferences and the version guard', () => {
+    const doc = generateOpenApiDocument();
+    const patch = doc.paths?.['/api/v1/proxy-groups/{id}']?.patch;
+    expect(patch?.responses).toHaveProperty('412');
+    const body = JSON.stringify(doc.components?.schemas?.ProxyGroupPatch);
+    for (const field of ['member_order', 'excluded_nodes', 'expectedVersion']) expect(body).toContain(field);
+  });
+
   it('exposes options and enabled on the Rule schema', () => {
     const doc = generateOpenApiDocument();
     const rule = doc.components?.schemas?.Rule as { properties?: Record<string, unknown> };

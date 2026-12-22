@@ -79,6 +79,12 @@ import { getConfigVersion } from '@/lib/repos/configVersionRepo';
 import { isActiveCurrentRenameTemplateOperator, isExecutableOperator } from '@/schemas/operator';
 import { compileGoRegex } from '@/lib/proxies/filterMatch';
 import {
+  adapterTypeName,
+  compileMemberPatterns,
+  MemberPatternError,
+  resolveGroupMembers,
+} from '@/lib/proxies/groupMembers';
+import {
   MAX_PROXY_NODES,
   MihomoProxyLimitError,
   MihomoProxyValidationError,
@@ -209,6 +215,13 @@ export interface ResolveOptions extends RenderOptions {
    * synchronous awaiting is preserved identically.
    */
   defer?: (task: () => Promise<void>) => void;
+  /**
+   * Expand managed dynamic groups into explicit ordered members (default true;
+   * Mihomo would otherwise re-sort include-all nodes by name). The Shadowrocket
+   * .conf export passes false to keep its dynamic group syntax; groups with a
+   * custom order or exclusions are expanded either way.
+   */
+  materializeDynamicGroups?: boolean;
 }
 
 export interface ResolveResult extends RenderResult {
@@ -762,7 +775,14 @@ async function resolveConfigInternal(
   // `rank` order, each merged underneath its optional template (group wins,
   // template fills gaps). Missing templates and duplicate names fail closed.
   const groupsToRender = transformedGroups.filter((g) => !chainWrapNames.has(g.name));
-  const proxyGroupRender = renderProxyGroupsBlock(groupsToRender, templates, chainWrapNames);
+  const proxyGroupRender = renderProxyGroupsBlock(groupsToRender, templates, {
+    chainCloneNames: chainWrapNames,
+    nodes: readProxyEntries(doc),
+    baseGroupNames: readEntryNames(doc, 'proxy-groups'),
+    hasProxyProviders: hasProxyProviders(doc),
+    materialize: opts.materializeDynamicGroups !== false,
+    warnings,
+  });
   if (PROXY_GROUPS_MARKER.test(expandedContent)) {
     // Function replacer: the block is user data (e.g. an exclude-filter of
     // "^直连$`^chain$" contains "$`"), and a string replacement would expand
@@ -992,7 +1012,7 @@ function applyKindBindings(
           'Full config render rejected: a single-sub proxy-group has no surviving nodes.',
         );
       }
-      return { ...g, proxies: nodes };
+      return { ...g, proxies: [...nodes] };
     }
 
     // collection-scope binding deprecated: any pre-migration `bound_collection_id`
@@ -1208,6 +1228,11 @@ function realizeChainWraps(
   const existingNames = new Set(nodeByName.keys());
 
   for (const wrap of wraps) {
+    if (wrap.member_order?.length || wrap.excluded_nodes?.length) {
+      throw new Error(
+        'Full config render rejected: a chained proxy-group cannot carry member_order or excluded_nodes.',
+      );
+    }
     const backend = wrap.proxies![0];
     const front = wrap['dialer-proxy']!;
     const backendNode = nodeByName.get(backend);
@@ -1255,6 +1280,140 @@ interface ProxyGroupBlockRender {
   count: number;
 }
 
+interface GroupRenderContext {
+  chainCloneNames: ReadonlySet<string>;
+  /** Every top-level proxy (chain clones included), in rendered order. */
+  nodes: ReadonlyArray<{ name: string; type: string }>;
+  baseGroupNames: readonly string[];
+  hasProxyProviders: boolean;
+  materialize: boolean;
+  warnings: string[];
+}
+
+interface GroupExpansionContext extends GroupRenderContext {
+  nodeNames: readonly string[];
+  /** Valid `empty-fallback` targets: built-ins and concrete proxies. */
+  concreteTargets: ReadonlySet<string>;
+  /** Valid fixed members: the above plus proxy-groups. */
+  memberTargets: ReadonlySet<string>;
+  adapterTypes: ReadonlyMap<string, string>;
+}
+
+function proxyGroupIssue(message: string, path: string): ConfigValidationError {
+  return new ConfigValidationError({
+    code: 'final_proxy_group_invalid',
+    message: `Full config render rejected: ${message}`,
+    section: 'proxy-groups',
+    path,
+    resource: 'rendered-config',
+  });
+}
+
+/**
+ * Replace a managed dynamic group's member source with the explicit ordered
+ * list (`lib/proxies/groupMembers`). Returns false when the group keeps its
+ * native fields: static groups, external proxy-providers, or an opted-out
+ * render without custom preferences.
+ *
+ * Expansion deletes the very fields the final validator would check, so they
+ * are all validated here first — also when this render keeps them.
+ */
+function expandManagedMembers(
+  group: ProxyGroup,
+  map: Record<string, unknown>,
+  path: string,
+  context: GroupExpansionContext,
+): boolean {
+  const includeAll = map['include-all-proxies'] === true || map['include-all'] === true;
+  const bound = group.kind === 'single-sub' && !!group.bound_subscription_id;
+  const external =
+    (Array.isArray(map.use) && map.use.length > 0) ||
+    (context.hasProxyProviders &&
+      (map['include-all'] === true || map['include-all-providers'] === true));
+  const customized = !!group.member_order?.length || !!group.excluded_nodes?.length;
+
+  if (customized && external) {
+    throw proxyGroupIssue(
+      'a proxy-group using external proxy-providers cannot carry member_order or excluded_nodes.',
+      path,
+    );
+  }
+  if (customized && includeAll && (bound || group.bound_collection_id)) {
+    throw proxyGroupIssue(
+      'a proxy-group mixing a source binding with include-all cannot carry member_order or excluded_nodes.',
+      path,
+    );
+  }
+  if (!includeAll && !bound) return false;
+
+  for (const field of ['filter', 'exclude-filter'] as const) {
+    try {
+      compileMemberPatterns(map[field] as string | undefined, field);
+    } catch (error) {
+      if (!(error instanceof MemberPatternError)) throw error;
+      throw proxyGroupIssue(`proxy-group ${field} is unsafe or invalid.`, `${path}.${field}`);
+    }
+  }
+  if (
+    map['exclude-type'] !== undefined &&
+    !ProxyGroupExcludeTypeSchema.safeParse(map['exclude-type']).success
+  ) {
+    throw proxyGroupIssue('proxy-group exclude-type is invalid.', `${path}.exclude-type`);
+  }
+  if (
+    map['empty-fallback'] !== undefined &&
+    !context.concreteTargets.has(map['empty-fallback'] as string)
+  ) {
+    throw proxyGroupIssue('a proxy-group empty-fallback is invalid.', `${path}.empty-fallback`);
+  }
+  const listed = (map.proxies as string[] | undefined) ?? [];
+  if (listed.some((name) => !context.memberTargets.has(name))) {
+    throw proxyGroupIssue('a proxy-group member is missing.', `${path}.proxies`);
+  }
+
+  if (external) return false;
+  // A plain binding has always been emitted as explicit members.
+  const boundOnly = bound && !includeAll;
+  if (!context.materialize && !customized && !boundOnly) return false;
+
+  let resolved: ReturnType<typeof resolveGroupMembers>;
+  try {
+    resolved = resolveGroupMembers({
+      group: map,
+      source: boundOnly ? 'bound' : 'auto',
+      nodeNames: boundOnly ? listed : context.nodeNames,
+      adapterTypes: context.adapterTypes,
+      chainCloneNames: context.chainCloneNames,
+      memberOrder: group.member_order,
+      excludedNodes: group.excluded_nodes,
+    });
+  } catch (error) {
+    if (!(error instanceof MemberPatternError)) throw error;
+    throw proxyGroupIssue(
+      `proxy-group ${error.field} is unsafe or invalid.`,
+      `${path}.${error.field}`,
+    );
+  }
+
+  map.proxies = resolved.members;
+  for (const field of EXPANDED_MEMBER_FIELDS) delete map[field];
+  if (resolved.unmatchedExcluded.length > 0) {
+    context.warnings.push(
+      `策略组「${group.name}」有 ${resolved.unmatchedExcluded.length} 个排除节点未匹配当前节点，可能已下线或改名。`,
+    );
+  }
+  return true;
+}
+
+const EXPANDED_MEMBER_FIELDS = [
+  'include-all-proxies',
+  'include-all',
+  'filter',
+  'exclude-filter',
+  'exclude-type',
+  'empty-fallback',
+] as const;
+
 /**
  * Build the `proxy-groups:` YAML block from the managed hash. Groups render
  * in `rank` order; ties broken by name for determinism. Each group is
@@ -1267,7 +1426,7 @@ interface ProxyGroupBlockRender {
 function renderProxyGroupsBlock(
   groups: ProxyGroup[],
   templates: ProxyGroupTemplate[],
-  chainCloneNames: Set<string>,
+  context: GroupRenderContext,
 ): ProxyGroupBlockRender {
   if (groups.length === 0) return { block: '', count: 0 };
 
@@ -1277,9 +1436,26 @@ function renderProxyGroupsBlock(
     return a.name.localeCompare(b.name);
   });
 
+  const nodeNames = context.nodes.map((node) => node.name);
+  const concreteTargets = new Set([...FIXED_BUILTIN_PROXY_NAMES, ...nodeNames]);
+  const expansion: GroupExpansionContext = {
+    ...context,
+    nodeNames,
+    concreteTargets,
+    memberTargets: new Set([
+      ...concreteTargets,
+      ...context.baseGroupNames,
+      ...groups.map((g) => g.name),
+    ]),
+    adapterTypes: new Map([
+      ...groups.map((g): [string, string] => [g.name, adapterTypeName(g.type)]),
+      ...context.nodes.map((node): [string, string] => [node.name, adapterTypeName(node.type)]),
+    ]),
+  };
+
   const seenName = new Set<string>();
   const emitted: Record<string, unknown>[] = [];
-  for (const g of ordered) {
+  for (const [index, g] of ordered.entries()) {
     if (seenName.has(g.name)) {
       throw new Error('Full config render rejected: managed proxy-group names are duplicated.');
     }
@@ -1295,8 +1471,14 @@ function renderProxyGroupsBlock(
       }
     }
     const map = mergeWithTemplate(g, template);
-    excludeChainClonesFromIncludeAll(map, chainCloneNames);
-    ensureFailClosedEmptyFallback(map);
+    // Every group owns its arrays: a shared reference would be emitted as a
+    // YAML alias, which the device patcher and size guards refuse.
+    if (Array.isArray(map.proxies)) map.proxies = [...map.proxies];
+    if (Array.isArray(map.use)) map.use = [...map.use];
+    if (!expandManagedMembers(g, map, `proxy-groups[${index}]`, expansion)) {
+      excludeChainClonesFromIncludeAll(map, context.chainCloneNames);
+      ensureFailClosedEmptyFallback(map);
+    }
     // A configured member source disappearing is a semantic failure, not an
     // availability hint. Substituting DIRECT would bypass the user's routing
     // policy while producing a successful-looking downloadable config.
@@ -1331,7 +1513,7 @@ function renderProxyGroupsBlock(
  */
 function excludeChainClonesFromIncludeAll(
   group: Record<string, unknown>,
-  cloneNames: Set<string>,
+  cloneNames: ReadonlySet<string>,
 ): void {
   if (cloneNames.size === 0) return;
   if (group['include-all-proxies'] !== true && group['include-all'] !== true) return;
@@ -1431,6 +1613,31 @@ function readProxyNames(doc: ReturnType<typeof parseDocument>): string[] {
     }
   }
   return out;
+}
+
+/** Name and type of every top-level proxy, base literals and injected nodes alike. */
+function readProxyEntries(
+  doc: ReturnType<typeof parseDocument>,
+): Array<{ name: string; type: string }> {
+  const node = doc.get('proxies', true);
+  if (!isSeq(node)) return [];
+  return node.items.flatMap((item) => {
+    const name = proxyEntryName(item);
+    if (name === undefined) return [];
+    const type = isMap(item) ? item.get('type') : (item as { type?: unknown }).type;
+    return [{ name, type: typeof type === 'string' ? type : '' }];
+  });
+}
+
+function readEntryNames(doc: ReturnType<typeof parseDocument>, field: string): string[] {
+  const node = doc.get(field, true);
+  if (!isSeq(node)) return [];
+  return node.items.flatMap((item) => proxyEntryName(item) ?? []);
+}
+
+function hasProxyProviders(doc: ReturnType<typeof parseDocument>): boolean {
+  const node = doc.get('proxy-providers', true);
+  return isMap(node) && node.items.length > 0;
 }
 
 /** Actual base-YAML rule-set references (comments and proxy credentials excluded). */

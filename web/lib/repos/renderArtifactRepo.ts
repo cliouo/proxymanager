@@ -28,8 +28,8 @@ import { getRedis } from '@/lib/redis/client';
 import { REDIS_KEYS } from '@/lib/redis/keys';
 import { FETCH_CACHE_EPOCH, parseFetchCacheMeta } from '@/lib/repos/fetchCacheRepo';
 
-/** Bump whenever the persisted artifact/manifest schema changes. */
-export const ARTIFACT_SCHEMA_VERSION = 1;
+/** Bump whenever the persisted artifact schema or the rendered output changes. */
+export const ARTIFACT_SCHEMA_VERSION = 2;
 
 /** 24-hour Redis GC safety-net TTL (correctness never relies on TTL alone). */
 export const RENDER_ARTIFACT_TTL_SECONDS = 24 * 60 * 60;

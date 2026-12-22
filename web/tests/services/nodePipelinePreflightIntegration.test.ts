@@ -584,6 +584,20 @@ describe('outer pipeline save integration', () => {
     expect(changes.rules[0].after.policy).toBe('日本 · Backup');
   });
 
+  it('migrates chained renames of members and preferences in one step', async () => {
+    const { subscription } = await aggregateFixture();
+    mocks.listProfiles.mockResolvedValue([profile(DIRECT_PROFILE_ID, { type: 'subscription', id: SUB_ID })]);
+    mocks.listProxyGroups.mockResolvedValue([{ id: DIRECT_PROFILE_ID, name: 'M', kind: 'raw', type: 'select', rank: 0, updated_at: 1,
+      'include-all-proxies': true, proxies: ['01', '02'], member_order: ['02', 'gone', '01'], excluded_nodes: ['02'] }]);
+    const context = await loadNamingCandidateContext('subscription', SUB_ID, 7);
+    const candidate = await context.analyze(subscription, { id: 'test', title: 'Test', template: '${region}' });
+    const ref = { profileId: DIRECT_PROFILE_ID, kind: 'manual' as const, owner: DIRECT_PROFILE_ID, blocked: false };
+    const changes = context.changesFor({ ...candidate, blocked: false,
+      references: [{ ...ref, before: '01', after: '02' }, { ...ref, before: '02', after: '03' }],
+      preferenceMigrations: [{ profileId: DIRECT_PROFILE_ID, groupId: DIRECT_PROFILE_ID, member_order: ['03', 'gone', '02'], excluded_nodes: ['03'] }] });
+    expect(changes[0].groups[0].after).toMatchObject({ proxies: ['02', '03'], member_order: ['03', 'gone', '02'], excluded_nodes: ['03'] });
+  });
+
   it.each([false, true])('rewrites a renamed empty-fallback before final preflight (inherited: %s)', async (inherited) => {
     const { subscription } = await aggregateFixture();
     mocks.getBase.mockResolvedValue({ content: 'proxies: []\n# === PROXY-GROUPS ===\nrules: ["MATCH,DIRECT"]\n', etag: 'base', updated_at: 1 });

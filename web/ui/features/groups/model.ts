@@ -1,4 +1,14 @@
-import { compileGoRegex, matchFilter } from '@/lib/proxies/filterMatch';
+import { compileGoRegex } from '@/lib/proxies/filterMatch';
+import {
+  adapterTypeName,
+  applyMemberOrder,
+  computeMinimalOrderPrefix,
+  MAX_MEMBER_PREFERENCES,
+  MemberPatternError,
+  mergeOfflineSlots,
+  resolveGroupMembers,
+  type ResolvedGroupMembers,
+} from '@/lib/proxies/groupMembers';
 import type {
   Collection,
   Profile,
@@ -42,8 +52,6 @@ export const ADAPTER_TYPES: Array<{ value: string; yaml: string }> = [
   { value: 'Direct', yaml: 'direct' },
 ];
 
-const YAML_TO_ADAPTER = new Map(ADAPTER_TYPES.map((t) => [t.yaml, t.value.toLowerCase()]));
-
 /** Quick-fill patterns for region groups. Two-letter codes are guarded so `US` never matches `RUSSIA`. */
 export const REGION_PRESETS = [
   { code: 'HK', label: '香港', name: '香港节点', pattern: '(?i)港|HK|Hong ?Kong' },
@@ -81,6 +89,10 @@ export interface Draft {
   excludeFilter: string;
   excludeType: string[];
   boundSubscriptionId: string;
+  /** Minimal ordered prefix of the final members; empty = default order. */
+  memberOrder: string[];
+  /** Exact node names left out of the dynamic/bound source. */
+  excludedNodes: string[];
   url: string;
   interval: string;
   tolerance: string;
@@ -113,6 +125,8 @@ export function toDraft(g: ProxyGroup): Draft {
     excludeFilter: g['exclude-filter'] ?? '',
     excludeType: g['exclude-type'] ? g['exclude-type'].split('|').filter(Boolean) : [],
     boundSubscriptionId: g.bound_subscription_id ?? '',
+    memberOrder: g.member_order ?? [],
+    excludedNodes: g.excluded_nodes ?? [],
     url: g.url ?? '',
     interval: str(g.interval),
     tolerance: str(g.tolerance),
@@ -147,6 +161,10 @@ type ApiRecord = Record<string, unknown>;
 /** The API-level member fields a draft stands for. */
 function membershipFields(d: Draft, original: ProxyGroup | null): ApiRecord {
   const excludeType = d.excludeType.length ? d.excludeType.join('|') : undefined;
+  const preferences = {
+    member_order: d.memberOrder.length ? d.memberOrder : undefined,
+    excluded_nodes: d.excludedNodes.length ? d.excludedNodes : undefined,
+  };
   switch (d.mode) {
     case 'manual':
       return {
@@ -157,6 +175,8 @@ function membershipFields(d: Draft, original: ProxyGroup | null): ApiRecord {
         'exclude-filter': undefined,
         'exclude-type': undefined,
         bound_subscription_id: undefined,
+        member_order: undefined,
+        excluded_nodes: undefined,
       };
     case 'auto':
       return {
@@ -167,6 +187,7 @@ function membershipFields(d: Draft, original: ProxyGroup | null): ApiRecord {
         'exclude-filter': text(d.excludeFilter),
         'exclude-type': excludeType,
         bound_subscription_id: undefined,
+        ...preferences,
       };
     case 'bound':
       return {
@@ -177,6 +198,7 @@ function membershipFields(d: Draft, original: ProxyGroup | null): ApiRecord {
         'exclude-filter': undefined,
         'exclude-type': undefined,
         bound_subscription_id: d.boundSubscriptionId || undefined,
+        ...preferences,
       };
     default:
       return {
@@ -187,6 +209,7 @@ function membershipFields(d: Draft, original: ProxyGroup | null): ApiRecord {
         'exclude-filter': text(d.excludeFilter),
         'exclude-type': excludeType,
         bound_subscription_id: original?.bound_subscription_id,
+        ...preferences,
       };
   }
 }
@@ -238,6 +261,8 @@ const NULLABLE = new Set([
   'notes',
   'template_id',
   'bound_subscription_id',
+  'member_order',
+  'excluded_nodes',
 ]);
 
 const same = (a: unknown, b: unknown) =>
@@ -256,7 +281,36 @@ export function buildPatch(group: ProxyGroup, d: Draft): ApiRecord {
     }
     patch[key] = value;
   }
+  // A new source clears stored preferences server-side unless the same request
+  // carries the ones chosen for it — so send them even when they look unchanged.
+  if ('bound_subscription_id' in patch) {
+    for (const key of ['member_order', 'excluded_nodes']) {
+      if (target[key] !== undefined) patch[key] = target[key];
+    }
+  }
   return patch;
+}
+
+/**
+ * Order and exclusions name members of one source, so switching the source
+ * starts clean; switching back to what is stored brings the stored ones back.
+ */
+export function sourceChange(
+  d: Draft,
+  next: { mode?: MemberMode; boundSubscriptionId?: string },
+  original: ProxyGroup,
+): Partial<Draft> {
+  const sourceOf = (x: Pick<Draft, 'mode' | 'boundSubscriptionId'>) =>
+    x.mode === 'bound' ? x.boundSubscriptionId : null;
+  const target = { ...d, ...next };
+  if (sourceOf(target) === sourceOf(d)) return next;
+  const stored = toDraft(original);
+  const keep = sourceOf(target) === sourceOf(stored);
+  return {
+    ...next,
+    memberOrder: keep ? stored.memberOrder : [],
+    excludedNodes: keep ? stored.excludedNodes : [],
+  };
 }
 
 /** POST body for a brand-new group (copy / presets). */
@@ -293,6 +347,10 @@ export function validateDraft(
   if (d.mode === 'bound' && !d.boundSubscriptionId) errors.members = '请选择要绑定的订阅源';
   if ((d.mode === 'auto' || d.mode === 'raw') && ctx.regexError) errors.filter = ctx.regexError;
   if ((d.mode === 'auto' || d.mode === 'raw') && ctx.excludeError) errors.excludeFilter = ctx.excludeError;
+
+  if (Math.max(d.memberOrder.length, d.excludedNodes.length) > MAX_MEMBER_PREFERENCES && d.mode !== 'manual') {
+    errors.members = `自定义排序或排除最多记录 ${MAX_MEMBER_PREFERENCES} 个成员，请恢复默认顺序或减少排除`;
+  }
 
   const numeric: Array<[keyof Draft, number]> = [
     ['interval', 1],
@@ -376,6 +434,24 @@ export function frontPoolNames(groups: Array<{ name: string; 'dialer-proxy'?: st
   return pools;
 }
 
+/** Chain wraps render as cloned nodes; they only join a group that lists them. */
+export function chainCloneNames(groups: ProxyGroup[]): Set<string> {
+  return new Set(groups.filter((g) => g['dialer-proxy'] && g.proxies?.length === 1).map((g) => g.name));
+}
+
+export interface AutoResult {
+  matched: string[];
+  error: string | null;
+  excludeError: string | null;
+  typeDropped: number;
+}
+
+const adapterTypesOf = (types: Map<string, string> | null, groups: ProxyGroup[] = []) =>
+  new Map([
+    ...groups.map((g): [string, string] => [g.name, adapterTypeName(g.type)]),
+    ...[...(types ?? [])].map(([name, type]): [string, string] => [name, adapterTypeName(type)]),
+  ]);
+
 /** Nodes an include-all group keeps: regex filter, exclude-filter, then exclude-type. */
 export function autoMembers(
   nodeNames: string[],
@@ -383,27 +459,159 @@ export function autoMembers(
   excludeFilter: string,
   excludeType: string[],
   nodeTypes: Map<string, string> | null,
-): { matched: string[]; error: string | null; excludeError: string | null; typeDropped: number } {
-  const include = matchFilter(nodeNames, filter);
-  if (include.error) {
-    const exclusionOnly = matchFilter(nodeNames, '', excludeFilter);
-    return { matched: [], error: include.error, excludeError: exclusionOnly.error, typeDropped: 0 };
+): AutoResult {
+  const view = tryResolve({
+    group: {
+      filter: text(filter),
+      'exclude-filter': text(excludeFilter),
+      'exclude-type': excludeType.join('|') || undefined,
+    },
+    source: 'auto',
+    nodeNames,
+    adapterTypes: adapterTypesOf(nodeTypes),
+  });
+  return {
+    matched: view.resolved?.matchedNodes ?? [],
+    error: view.error,
+    excludeError: view.excludeError,
+    typeDropped: view.resolved?.typeDropped ?? 0,
+  };
+}
+
+type ResolveInput = Parameters<typeof resolveGroupMembers>[0];
+
+function tryResolve(input: ResolveInput): {
+  resolved: ResolvedGroupMembers | null;
+  error: string | null;
+  excludeError: string | null;
+} {
+  try {
+    return { resolved: resolveGroupMembers(input), error: null, excludeError: null };
+  } catch (error) {
+    if (!(error instanceof MemberPatternError)) throw error;
+    return error.field === 'filter'
+      ? { resolved: null, error: error.message, excludeError: null }
+      : { resolved: null, error: null, excludeError: error.message };
   }
-  const excluded = matchFilter(include.matched, '', excludeFilter);
-  if (excluded.error) return { matched: include.matched, error: null, excludeError: excluded.error, typeDropped: 0 };
-  let matched = excluded.matched;
-  let typeDropped = 0;
-  if (excludeType.length && nodeTypes) {
-    const banned = new Set(excludeType.map((t) => t.toLowerCase()));
-    matched = matched.filter((name) => {
-      const yaml = nodeTypes.get(name);
-      const adapter = yaml ? (YAML_TO_ADAPTER.get(yaml.toLowerCase()) ?? yaml.toLowerCase()) : null;
-      const drop = adapter !== null && banned.has(adapter);
-      if (drop) typeDropped++;
-      return !drop;
-    });
-  }
-  return { matched, error: null, excludeError: null, typeDropped };
+}
+
+/** The editor's view of a dynamic/bound group — same computation as the render engine. */
+export interface MembersView {
+  /** Candidate nodes of the current source (null while the catalog is unavailable). */
+  nodeNames: string[] | null;
+  resolved: ResolvedGroupMembers | null;
+  error: string | null;
+  excludeError: string | null;
+  /** Members also come from external proxy-providers, which the server cannot order. */
+  external: boolean;
+}
+
+export function membersView(d: Draft, original: ProxyGroup | null, ctx: SummaryContext): MembersView {
+  const { catalog } = ctx;
+  const template = ctx.templates?.find((t) => t.id === d.templateId);
+  const own = draftToApi(d, original);
+  // Group wins, template fills gaps (mergeWithTemplate); filter/proxies are group-only.
+  const field = <T,>(key: keyof ProxyGroupTemplate & keyof ProxyGroup): T | undefined =>
+    (own[key] ?? original?.[key] ?? template?.[key]) as T | undefined;
+  const inherited = (key: 'exclude-filter' | 'exclude-type' | 'empty-fallback') =>
+    (own[key] ?? template?.[key]) as string | undefined;
+  const external =
+    !!original?.use?.length ||
+    (!!catalog.hasProviders &&
+      (field<boolean>('include-all') === true || field<boolean>('include-all-providers') === true));
+
+  const clones = chainCloneNames(ctx.groups);
+  const bound = d.mode === 'bound';
+  const sub = bound ? ctx.subsById.get(d.boundSubscriptionId) : undefined;
+  const nodeNames = bound
+    ? sub && catalog.bySub
+      ? (catalog.bySub[sub.name] ?? [])
+      : null
+    : (catalog.names?.filter((name) => !clones.has(name)) ?? null);
+  const attempt = tryResolve({
+    group: {
+      proxies: own.proxies as string[],
+      filter: own.filter as string | undefined,
+      'exclude-filter': inherited('exclude-filter'),
+      'exclude-type': inherited('exclude-type'),
+      'empty-fallback': inherited('empty-fallback'),
+    },
+    source: bound ? 'bound' : 'auto',
+    nodeNames: (bound ? nodeNames : catalog.names) ?? [],
+    adapterTypes: adapterTypesOf(catalog.types, ctx.groups),
+    chainCloneNames: clones,
+    memberOrder: d.memberOrder,
+    excludedNodes: d.excludedNodes,
+  });
+  return { ...attempt, resolved: nodeNames ? attempt.resolved : null, nodeNames, external };
+}
+
+/* ─── member order ───────────────────────────────────────────────────── */
+
+/** Store `desired` (a permutation of the visible members), keeping offline records in their slots. */
+export function orderFrom(desired: string[], baseMembers: string[], stored: string[]): string[] {
+  const present = new Set(baseMembers);
+  return computeMinimalOrderPrefix(
+    mergeOfflineSlots(desired, stored),
+    baseMembers,
+    stored.filter((name) => !present.has(name)),
+  );
+}
+
+/** Move one member to where another currently sits, by name in the complete list. */
+export function moveMember(members: string[], name: string, target: string): string[] {
+  const from = members.indexOf(name);
+  const to = members.indexOf(target);
+  if (from < 0 || to < 0 || from === to) return members;
+  const next = members.filter((member) => member !== name);
+  next.splice(to, 0, name);
+  return next;
+}
+
+/**
+ * Pin to the top. Consecutive pins stack in click order (A then B → A, B);
+ * pinning something already in the run moves it to the very first place.
+ */
+export function pinMember(
+  members: string[],
+  name: string,
+  run: string[],
+): { members: string[]; run: string[] } {
+  // The run only counts while it is still exactly the head of the list.
+  const active = run.every((pinned, index) => members[index] === pinned) ? run : [];
+  const next = active.includes(name)
+    ? [name, ...active.filter((pinned) => pinned !== name)]
+    : [...active, name];
+  const head = new Set(next);
+  return { members: [...next, ...members.filter((member) => !head.has(member))], run: next };
+}
+
+/** Preferences that name nothing in the current source: offline, renamed or deleted. */
+export function staleRecords(d: Draft, view: MembersView, groupNames: Set<string>): Set<string> {
+  if (!view.nodeNames) return new Set();
+  const nodes = new Set(view.nodeNames);
+  const known = (name: string) =>
+    nodes.has(name) || groupNames.has(name) || isBuiltinPolicy(name) || d.proxies.includes(name);
+  return new Set([...d.memberOrder, ...d.excludedNodes].filter((name) => !known(name)));
+}
+
+/** Explicit clean-up requested by the user; never run on save. */
+export function dropRecords(d: Draft, stale: Set<string>, baseMembers: string[]): Partial<Draft> {
+  const order = d.memberOrder.filter((name) => !stale.has(name));
+  return {
+    memberOrder: orderFrom(applyMemberOrder(baseMembers, order), baseMembers, order),
+    excludedNodes: d.excludedNodes.filter((name) => !stale.has(name)),
+  };
+}
+
+/** Change the fixed members; removed ones that no longer belong lose their order record too. */
+export function setFixedMembers(d: Draft, proxies: string[], view: MembersView): Partial<Draft> {
+  const kept = new Set([...proxies, ...(view.resolved?.matchedNodes ?? [])]);
+  const removed = new Set(d.proxies.filter((name) => !kept.has(name)));
+  return {
+    proxies,
+    ...(view.resolved ? { memberOrder: d.memberOrder.filter((name) => !removed.has(name)) } : {}),
+  };
 }
 
 export function adapterOfYaml(yaml: string): string | undefined {
@@ -460,34 +668,32 @@ export function bucketBySection(groups: ProxyGroup[]): Bucket[] {
 }
 
 export interface CatalogLike {
+  /** Every node in rendered order, chain clones included. */
   names: string[] | null;
   bySub: Record<string, string[]> | null;
   types: Map<string, string> | null;
+  hasProviders?: boolean;
 }
 
 export interface SummaryContext {
   catalog: CatalogLike;
   groupNames: Set<string>;
   subsById: Map<string, SubscriptionAdminView>;
+  groups: ProxyGroup[];
+  templates: ProxyGroupTemplate[] | undefined;
 }
 
 export function sourceLabel(sub: Pick<SubscriptionAdminView, 'display_name' | 'name'> | undefined): string {
   return sub ? sub.display_name || sub.name : '未知订阅源';
 }
 
-/** Node names an include-all / bound group resolves to (null = unknown). */
+/** Node members an include-all / bound group ends up with, in order (null = unknown). */
 export function resolvedNodes(g: ProxyGroup, ctx: SummaryContext): string[] | null {
-  const { catalog } = ctx;
-  if (g.kind === 'single-sub') {
-    const sub = g.bound_subscription_id ? ctx.subsById.get(g.bound_subscription_id) : undefined;
-    if (!sub || !catalog.bySub) return null;
-    return catalog.bySub[sub.name] ?? [];
-  }
-  if (g['include-all-proxies'] && catalog.names) {
-    const types = g['exclude-type'] ? g['exclude-type'].split('|') : [];
-    return autoMembers(catalog.names, g.filter ?? '', g['exclude-filter'] ?? '', types, catalog.types).matched;
-  }
-  return null;
+  if (g.kind !== 'single-sub' && !g['include-all-proxies']) return null;
+  const view = membersView(toDraft(g), g, ctx);
+  if (!view.nodeNames) return null;
+  const nodes = new Set(view.nodeNames);
+  return view.resolved?.emptied ? [] : (view.resolved?.members.filter((name) => nodes.has(name)) ?? []);
 }
 
 /** One-line member description for list rows. */
