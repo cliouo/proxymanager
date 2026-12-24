@@ -42,6 +42,7 @@ export type {
   SubscriptionTraffic,
   SubscriptionUpdate,
   TailscaleDeviceFeatureUpdate,
+  TailscaleOutputMode,
   PublicTailscaleDeviceFeature,
   AssistantConfig,
   AssistantConfigUpdate,

@@ -119,6 +119,7 @@ const FIXED_BUILTIN_PROXY_NAMES = new Set([
   'PASS',
   'PASS-RULE',
 ]);
+export const MESH_TAILSCALE_BUILTIN_POLICY = 'TAILSCALE';
 const FIXED_PROXY_GROUP_TYPES = new Set(['select', 'url-test', 'fallback', 'load-balance']);
 const FIXED_PROXY_GROUP_FIELDS = new Set([
   'name',
@@ -1911,12 +1912,17 @@ export function validateFinalRenderedConfigWithMetadata(
     }
   }
   const root = doc.toJSON() as Record<string, unknown>;
+  const meshTailscaleEnabled = isMeshTailscaleEnabled(root);
 
   const proxies = readObjectSequence(root.proxies, 'proxies');
   const proxyNames = new Set<string>();
   for (const proxy of proxies) {
     const name = readFinalName(proxy, 'proxy');
-    if (FIXED_BUILTIN_PROXY_NAMES.has(name) || name === 'GLOBAL') {
+    if (
+      FIXED_BUILTIN_PROXY_NAMES.has(name) ||
+      name === 'GLOBAL' ||
+      (meshTailscaleEnabled && name === MESH_TAILSCALE_BUILTIN_POLICY)
+    ) {
       throw new Error('Full config render rejected: a proxy uses a reserved Mihomo name.');
     }
     if (proxyNames.has(name)) {
@@ -1954,7 +1960,12 @@ export function validateFinalRenderedConfigWithMetadata(
     if (typeof type !== 'string' || !FIXED_PROXY_GROUP_TYPES.has(type)) {
       throw new Error('Full config render rejected: a proxy-group type is unsupported.');
     }
-    if (FIXED_BUILTIN_PROXY_NAMES.has(name) || proxyNames.has(name) || groupNames.has(name)) {
+    if (
+      FIXED_BUILTIN_PROXY_NAMES.has(name) ||
+      (meshTailscaleEnabled && name === MESH_TAILSCALE_BUILTIN_POLICY) ||
+      proxyNames.has(name) ||
+      groupNames.has(name)
+    ) {
       throw new Error('Full config render rejected: a proxy-group name collides.');
     }
     if (
@@ -2069,6 +2080,9 @@ export function validateFinalRenderedConfigWithMetadata(
   validateFinalProxyAndGroupDag(dependencyEdges);
 
   const rulePolicyTargets = new Set([...dialerTargets]);
+  if (meshTailscaleEnabled) {
+    rulePolicyTargets.add(MESH_TAILSCALE_BUILTIN_POLICY);
+  }
   const subRules = readFinalSubRules(root['sub-rules']);
   const subRuleNames = new Set(Object.keys(subRules));
   const subRuleEdges = new Map<string, string[]>();
@@ -2530,6 +2544,14 @@ function readOptionalStringArray(value: unknown, field: string): string[] {
     throw new Error(`Full config render rejected: ${field} must be a string array.`);
   }
   return value as string[];
+}
+
+function isMeshTailscaleEnabled(root: Record<string, unknown>): boolean {
+  return (
+    isPlainObject(root.mesh) &&
+    isPlainObject(root.mesh.tailscale) &&
+    root.mesh.tailscale.enable === true
+  );
 }
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {

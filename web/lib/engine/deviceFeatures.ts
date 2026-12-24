@@ -1,7 +1,13 @@
-import { isMap, isSeq, parseDocument, type Document, type YAMLSeq } from 'yaml';
+import { isMap, isScalar, isSeq, parseDocument, type Document, type YAMLSeq } from 'yaml';
 import { ConfigValidationError } from '@/lib/config/errors';
+import { MESH_TAILSCALE_BUILTIN_POLICY } from '@/lib/engine/resolve';
 import { RuleCreateSchema, ruleLine } from '@/schemas/rule';
-import { tailscaleServiceRouteKey, type DeviceFeatures, type TailscaleDeviceFeature } from '@/schemas/device';
+import {
+  tailscaleOutputMode,
+  tailscaleServiceRouteKey,
+  type DeviceFeatures,
+  type TailscaleDeviceFeature,
+} from '@/schemas/device';
 
 export const TAILNET_CIDR = '100.64.0.0/10';
 export const DEFAULT_TAILSCALE_GROUP_NAME = 'Tailscale';
@@ -177,6 +183,87 @@ export function hasEnabledDeviceFeatures(features: DeviceFeatures): boolean {
   return Boolean(features.tailscale) || (features.tailscaleInstances?.length ?? 0) > 0;
 }
 
+function emitFlclashMeshTailscale(
+  doc: Document,
+  legacyFeature: TailscaleDeviceFeature,
+  additionalCount: number,
+  deviceLabel: string,
+): Document {
+  if (additionalCount > 0) {
+    throw featureIssue(
+      'device_tailscale_flclash_mesh_single_instance',
+      `设备「${deviceLabel}」的 FlClash Mesh 模式仅支持单个顶层 mesh.tailscale，不能同时配置附加 Tailscale 实例。`,
+      'features.tailscaleInstances',
+    );
+  }
+
+  const existingProxies = doc.get('proxies', true);
+  if (isSeq(existingProxies) && hasLegacyTailscale(existingProxies)) {
+    throw featureIssue(
+      'device_tailscale_legacy_conflict',
+      `设备「${deviceLabel}」无法启用 Tailscale：配置文件仍含旧版共享接入，请先迁移到具体设备。`,
+      'features.tailscale',
+    );
+  }
+
+  const existingMesh = doc.get('mesh', true);
+  const isNullMesh =
+    existingMesh === undefined ||
+    existingMesh === null ||
+    (isScalar(existingMesh) && existingMesh.value === null);
+  if (!isNullMesh && !isMap(existingMesh)) {
+    throw featureIssue(
+      'device_feature_section_invalid',
+      `设备「${deviceLabel}」无法启用 FlClash Mesh Tailscale：最终配置的 "mesh" 不是对象。`,
+      'mesh',
+    );
+  }
+  if (isMap(existingMesh) && existingMesh.has('tailscale')) {
+    throw featureIssue(
+      'device_tailscale_mesh_conflict',
+      `设备「${deviceLabel}」无法启用 FlClash Mesh Tailscale：最终配置已包含 "mesh.tailscale"。`,
+      'mesh.tailscale',
+    );
+  }
+
+  const { stateDir } = tailscaleDefaultNames(legacyFeature, true);
+  const tailscaleConfig = {
+    enable: true,
+    hostname: legacyFeature.hostname,
+    ...(legacyFeature.authKey ? { 'auth-key': legacyFeature.authKey } : {}),
+    ...(legacyFeature.controlUrl ? { 'control-url': legacyFeature.controlUrl } : {}),
+    'state-dir': stateDir,
+    ephemeral: legacyFeature.ephemeral,
+    'accept-routes': legacyFeature.acceptRoutes,
+    ...(legacyFeature.exitNode ? { 'exit-node': legacyFeature.exitNode } : {}),
+    'exit-node-allow-lan-access': legacyFeature.exitNodeAllowLanAccess,
+  };
+  if (isMap(existingMesh)) {
+    existingMesh.set('tailscale', doc.createNode(tailscaleConfig));
+  } else {
+    doc.set('mesh', doc.createNode({ tailscale: tailscaleConfig }));
+  }
+
+  const rules = sequence(doc, 'rules');
+  const lines =
+    legacyFeature.routeMode === 'service'
+      ? serviceRouteLines(
+          legacyFeature,
+          MESH_TAILSCALE_BUILTIN_POLICY,
+          deviceLabel,
+          'features.tailscale',
+        )
+      : cidrLines(
+          legacyFeature,
+          MESH_TAILSCALE_BUILTIN_POLICY,
+          deviceLabel,
+          'features.tailscale',
+        );
+  rules.items.splice(0, 0, ...lines.map((line) => doc.createNode(line)));
+
+  return doc;
+}
+
 /**
  * Inject typed device-only features into an already-parsed YAML `Document`
  * in-place, returning the same document. Used by `buildDeviceConfigFull` to
@@ -191,6 +278,20 @@ export function emitDeviceFeaturesOnDocument(
   const legacyFeature = features.tailscale;
   const additional = features.tailscaleInstances ?? [];
   if (!legacyFeature && additional.length === 0) return doc;
+
+  if (legacyFeature && tailscaleOutputMode(legacyFeature) === 'flclash-mesh') {
+    return emitFlclashMeshTailscale(doc, legacyFeature, additional.length, deviceLabel);
+  }
+
+  for (let i = 0; i < additional.length; i += 1) {
+    if (tailscaleOutputMode(additional[i]) !== 'mihomo') {
+      throw featureIssue(
+        'device_tailscale_instance_output_mode_invalid',
+        `设备「${deviceLabel}」的附加 Tailscale 实例仅支持 mihomo 输出模式。`,
+        `features.tailscaleInstances[${i}].outputMode`,
+      );
+    }
+  }
 
   const proxies = sequence(doc, 'proxies');
   if (hasLegacyTailscale(proxies)) {

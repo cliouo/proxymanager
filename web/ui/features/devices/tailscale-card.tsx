@@ -6,7 +6,12 @@ import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from '@ui-sdk/react
 import { api, errorMessage } from '@/ui/data/api';
 import { keys, refreshProfile } from '@/ui/data/hooks';
 import { useQuery } from '@/ui/data/query';
-import type { PublicDevice, PublicTailscaleDeviceFeature, TailscaleDeviceFeatureUpdate } from '@/ui/data/types';
+import type {
+  PublicDevice,
+  PublicTailscaleDeviceFeature,
+  TailscaleDeviceFeatureUpdate,
+  TailscaleOutputMode,
+} from '@/ui/data/types';
 import { cn } from '@/ui/lib/cn';
 import {
   Badge,
@@ -50,6 +55,7 @@ interface Form {
   extraCidrs: string[];
   nodeName: string;
   groupName: string;
+  outputMode: TailscaleOutputMode;
   /** `cidr` routes the whole tailnet; `service` routes only the listed pairs. */
   routeMode: 'cidr' | 'service';
   routes: ServiceRouteDraft[];
@@ -72,6 +78,7 @@ function fromFeature(feature: PublicTailscaleDeviceFeature | null, deviceName: s
     extraCidrs: feature?.extraCidrs ?? [],
     nodeName: feature?.nodeName ?? '',
     groupName: feature?.groupName ?? '',
+    outputMode: feature?.outputMode === 'flclash-mesh' ? 'flclash-mesh' : 'mihomo',
     routeMode: feature?.routeMode === 'service' ? 'service' : 'cidr',
     routes:
       feature?.serviceRoutes && feature.serviceRoutes.length > 0
@@ -98,6 +105,7 @@ function toPayload(form: Form): TailscaleDeviceFeatureUpdate {
       : { serviceRoutes: null, extraCidrs: form.extraCidrs }),
     nodeName: opt(form.nodeName),
     groupName: opt(form.groupName),
+    outputMode: form.outputMode,
     ...(form.authMode === 'set' && form.authKey.trim()
       ? { authKey: form.authKey.trim() }
       : form.authMode === 'clear'
@@ -317,11 +325,28 @@ export function TailscaleCard({
                 }
               </Field>
             </div>
+            <div className="flex flex-col gap-2">
+              <SegmentedControl
+                size="sm"
+                label="输出模式"
+                value={form.outputMode}
+                onChange={(outputMode) => update({ outputMode })}
+                options={[
+                  { value: 'mihomo', label: 'Mihomo' },
+                  { value: 'flclash-mesh', label: 'FlClash Mesh' },
+                ]}
+              />
+              <p className="text-xs leading-relaxed text-ink-3">
+                「Mihomo」写入 proxies / proxy-groups，并把规则指向 Tailscale 策略组；「FlClash Mesh」写入顶层 mesh.tailscale，并把规则指向内建 TAILSCALE，不生成 UDP 或 inbound 配置，且不支持附加实例。
+              </p>
+            </div>
             <div className="grid gap-x-6 gap-y-1 sm:grid-cols-2">
               {(
                 [
                   ['acceptRoutes', '接受子网路由', '使用 tailnet 里其他设备广播的网段'],
-                  ['udp', 'UDP 转发', '允许 UDP 流量经由 Tailscale'],
+                  ...(form.outputMode === 'flclash-mesh'
+                    ? []
+                    : ([['udp', 'UDP 转发', '允许 UDP 流量经由 Tailscale']] as const)),
                   ['ephemeral', '临时节点', '断开后自动从 tailnet 移除'],
                   ['exitNodeAllowLanAccess', '出口节点下仍可访问局域网', '使用出口节点时保留本地网络'],
                 ] as const
@@ -411,21 +436,25 @@ export function TailscaleCard({
                       />
                     )}
                   </Field>
-                  <Field label="节点名" optional>
-                    {(id) => (
-                      <Input
-                        id={id}
-                        value={form.nodeName}
-                        placeholder={`ts-${form.hostname || 'hostname'}`}
-                        onChange={(e) => update({ nodeName: e.target.value })}
-                      />
-                    )}
-                  </Field>
-                  <Field label="策略组名" optional>
-                    {(id) => (
-                      <Input id={id} value={form.groupName} placeholder="Tailscale" onChange={(e) => update({ groupName: e.target.value })} />
-                    )}
-                  </Field>
+                  {form.outputMode !== 'flclash-mesh' && (
+                    <>
+                      <Field label="节点名" optional>
+                        {(id) => (
+                          <Input
+                            id={id}
+                            value={form.nodeName}
+                            placeholder={`ts-${form.hostname || 'hostname'}`}
+                            onChange={(e) => update({ nodeName: e.target.value })}
+                          />
+                        )}
+                      </Field>
+                      <Field label="策略组名" optional>
+                        {(id) => (
+                          <Input id={id} value={form.groupName} placeholder="Tailscale" onChange={(e) => update({ groupName: e.target.value })} />
+                        )}
+                      </Field>
+                    </>
+                  )}
                 </div>
               </CollapsiblePanel>
             </Collapsible>
@@ -468,6 +497,14 @@ export function TailscaleCard({
               profileId={profileId}
               device={{ id: device.id, name: device.name }}
               isTemplate={isTemplate}
+              disabledByFlclashMesh={
+                form?.outputMode === 'flclash-mesh' || feature?.outputMode === 'flclash-mesh'
+              }
+              flclashMeshPendingSave={
+                feature?.outputMode === 'flclash-mesh' &&
+                !!form &&
+                form.outputMode !== 'flclash-mesh'
+              }
             />
           </div>
         )}

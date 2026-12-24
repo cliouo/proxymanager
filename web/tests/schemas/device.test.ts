@@ -5,7 +5,9 @@ import {
   MAX_TAILSCALE_INSTANCES_PER_DEVICE,
   TailscaleDeviceFeatureUpdateSchema,
   TailscaleInstanceCreateSchema,
+  TailscaleInstanceUpdateSchema,
   publicDeviceFeatures,
+  tailscaleOutputMode,
   tailscaleServiceRouteKey,
 } from '@/schemas';
 
@@ -286,5 +288,74 @@ describe('DeviceSchema features', () => {
         serviceRoutes: [],
       }),
     ).toThrow();
+  });
+
+  it('defaults outputMode to mihomo and validates flclash-mesh constraints', () => {
+    expect(tailscaleOutputMode({})).toBe('mihomo');
+    expect(tailscaleOutputMode({ outputMode: 'mihomo' })).toBe('mihomo');
+    expect(tailscaleOutputMode({ outputMode: 'flclash-mesh' })).toBe('flclash-mesh');
+
+    const parsed = DeviceFeaturesSchema.parse({
+      tailscale: { hostname: 'mesh-dev', outputMode: 'flclash-mesh' },
+    });
+    expect(parsed.tailscale?.outputMode).toBe('flclash-mesh');
+
+    expect(() =>
+      TailscaleDeviceFeatureUpdateSchema.parse({
+        hostname: 'mesh-dev',
+        outputMode: 'invalid-mode',
+      }),
+    ).toThrow();
+
+    expect(() =>
+      DeviceFeaturesSchema.parse({
+        tailscale: { hostname: 'mesh-dev', outputMode: 'flclash-mesh' },
+        tailscaleInstances: [
+          {
+            id: '22222222-2222-4222-8222-222222222222',
+            hostname: 'extra-a',
+            routeMode: 'service',
+            serviceRoutes: [{ ip: '100.100.1.2', port: 443 }],
+          },
+        ],
+      }),
+    ).toThrow(/FlClash Mesh/);
+
+    const badInstanceResult = DeviceFeaturesSchema.safeParse({
+      tailscaleInstances: [
+        {
+          id: '22222222-2222-4222-8222-222222222222',
+          hostname: 'extra-a',
+          outputMode: 'flclash-mesh',
+          routeMode: 'service',
+          serviceRoutes: [{ ip: '100.100.1.2', port: 443 }],
+        },
+      ],
+    });
+    expect(badInstanceResult.success).toBe(false);
+    if (!badInstanceResult.success) {
+      expect(badInstanceResult.error.issues.some((i) => i.path.join('.') === 'tailscaleInstances.0.outputMode')).toBe(true);
+    }
+
+    expect(
+      TailscaleInstanceCreateSchema.parse({
+        hostname: 'extra',
+        outputMode: 'mihomo',
+        serviceRoutes: [{ ip: '100.100.1.2', port: 443 }],
+      }).outputMode,
+    ).toBe('mihomo');
+    expect(() =>
+      TailscaleInstanceCreateSchema.parse({
+        hostname: 'extra',
+        outputMode: 'flclash-mesh',
+        serviceRoutes: [{ ip: '100.100.1.2', port: 443 }],
+      }),
+    ).toThrow();
+    expect(() =>
+      TailscaleInstanceUpdateSchema.parse({
+        outputMode: 'flclash-mesh',
+      }),
+    ).toThrow();
+    expect(TailscaleInstanceUpdateSchema.parse({ outputMode: 'mihomo' }).outputMode).toBe('mihomo');
   });
 });

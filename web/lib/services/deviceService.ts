@@ -22,7 +22,7 @@ import {
 import { getProfile, listProfiles } from '@/lib/repos/profilesRepo';
 import type { AuditEventInput } from '@/lib/scenarios/_shared/types';
 import { preflightProfileConfig } from '@/lib/services/configPreflight';
-import { DeviceCreateSchema, TailscaleDeviceFeatureSchema, TailscaleDeviceFeatureUpdateSchema, TailscaleInstanceCreateSchema, TailscaleInstanceUpdateSchema, DeviceUpdateSchema, MAX_DEVICES_PER_PROFILE, MAX_TAILSCALE_INSTANCES_PER_DEVICE, publicDeviceFeatures, tailscaleServiceRouteKey, type Device, type DeviceCreate, type PublicDeviceFeatures, type PublicTailscaleDeviceFeature, type TailscaleDeviceFeature, type TailscaleDeviceFeatureUpdate, type TailscaleInstanceCreate, type TailscaleInstanceUpdate, type DeviceUpdate } from '@/schemas/device';
+import { DeviceCreateSchema, TailscaleDeviceFeatureSchema, TailscaleDeviceFeatureUpdateSchema, TailscaleInstanceCreateSchema, TailscaleInstanceUpdateSchema, DeviceUpdateSchema, MAX_DEVICES_PER_PROFILE, MAX_TAILSCALE_INSTANCES_PER_DEVICE, publicDeviceFeatures, tailscaleOutputMode, tailscaleServiceRouteKey, type Device, type DeviceCreate, type PublicDeviceFeatures, type PublicTailscaleDeviceFeature, type TailscaleDeviceFeature, type TailscaleDeviceFeatureUpdate, type TailscaleInstanceCreate, type TailscaleInstanceUpdate, type DeviceUpdate } from '@/schemas/device';
 import type { Profile } from '@/schemas/profile';
 
 function nowSeconds(): number {
@@ -674,8 +674,14 @@ async function putDeviceTailscaleFeatureImpl(
     const existing = target.features?.tailscale;
     // Routing is resolved separately below: an omitted list must preserve what
     // is stored, so it can never be spread straight into the new record.
-    const { authKey: submittedAuthKey, serviceRoutes: submittedRoutes, ...featureFields } = parsed;
+    const {
+      authKey: submittedAuthKey,
+      serviceRoutes: submittedRoutes,
+      outputMode: submittedOutputMode,
+      ...featureFields
+    } = parsed;
     void submittedRoutes;
+    const outputMode = submittedOutputMode ?? existing?.outputMode;
     const authKey =
       submittedAuthKey === undefined
         ? existing?.authKey
@@ -684,12 +690,18 @@ async function putDeviceTailscaleFeatureImpl(
           : submittedAuthKey;
     const feature = TailscaleDeviceFeatureSchema.parse({
       ...featureFields,
+      ...(outputMode ? { outputMode } : {}),
       ...resolveLegacyRouting(parsed, existing),
       ...(authKey ? { authKey } : {}),
     });
+    const instances = deviceInstances(target);
+    if (tailscaleOutputMode(feature) === 'flclash-mesh' && instances.length > 0) {
+      throw ProblemDetailsError.conflict(
+        `设备「${target.name}」已存在附加 Tailscale 实例，无法切换到 FlClash Mesh 模式；请先删除附加实例。`,
+      );
+    }
     assertTailnetIdentityFree(current, deviceId, feature);
 
-    const instances = deviceInstances(target);
     const entries = [
       { feature, legacy: true },
       ...instances.map((instance) => ({ feature: instance, legacy: false })),
@@ -801,6 +813,14 @@ async function createDeviceTailscaleInstanceImpl(
     if (stableProfile.kind === 'template') {
       throw ProblemDetailsError.unprocessable(
         '模版不保存 Tailscale 设备身份；请从模版新建普通配置后，再在具体设备上添加实例。',
+      );
+    }
+    if (
+      target.features?.tailscale &&
+      tailscaleOutputMode(target.features.tailscale) === 'flclash-mesh'
+    ) {
+      throw ProblemDetailsError.conflict(
+        `设备「${target.name}」的 Tailscale 当前为 FlClash Mesh 模式，仅支持单个顶层 mesh.tailscale，不能再新增附加实例。`,
       );
     }
     const instances = deviceInstances(target);
