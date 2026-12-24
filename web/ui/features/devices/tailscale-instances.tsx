@@ -441,10 +441,12 @@ export function AdditionalInstances({
   profileId,
   device,
   isTemplate,
+  disabledByFlclashMesh = false,
 }: {
   profileId: string;
   device: { id: string; name: string };
   isTemplate: boolean;
+  disabledByFlclashMesh?: boolean;
 }) {
   const key = keys.scoped(profileId, `device-ts-instances:${device.id}`);
   const query = useQuery<InstanceSummary>(key, () =>
@@ -503,12 +505,18 @@ export function AdditionalInstances({
           size="sm"
           variant="secondary"
           icon={Plus}
-          disabled={isTemplate || query.isLoading}
+          disabled={isTemplate || disabledByFlclashMesh || query.isLoading}
           onClick={() => setEditing({ instance: null })}
         >
           新增实例
         </Button>
       </div>
+
+      {disabledByFlclashMesh && (
+        <p className="rounded-lg border border-line bg-surface-2/60 px-3 py-2 text-xs text-ink-3">
+          当前为 FlClash Mesh 模式，仅支持单个顶层 mesh.tailscale，无法新增附加实例。
+        </p>
+      )}
 
       {isTemplate ? (
         <p className="text-xs text-ink-3">模版不保存 Tailscale 身份。</p>

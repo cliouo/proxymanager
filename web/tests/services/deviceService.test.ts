@@ -972,6 +972,62 @@ describe('deviceService Tailscale instances', () => {
     expect(statusOf(error)).toBe(412);
     expect(mocks.recordEvent).not.toHaveBeenCalled();
   });
+
+  it('persists flclash-mesh outputMode and preserves it when a legacy PUT omits outputMode', async () => {
+    const current = device({ name: 'server' });
+    setBracketSnapshot([current]);
+
+    const saved = await putDeviceTailscaleFeature(PROFILE_ID, current.id, {
+      hostname: 'mesh-server',
+      outputMode: 'flclash-mesh',
+    });
+    expect(saved.feature?.outputMode).toBe('flclash-mesh');
+    expect(lastCandidateDevices?.[0].features.tailscale?.outputMode).toBe('flclash-mesh');
+
+    setBracketSnapshot([lastCandidateDevices![0]]);
+    const updated = await putDeviceTailscaleFeature(PROFILE_ID, current.id, {
+      hostname: 'mesh-server-renamed',
+    });
+    expect(updated.feature?.outputMode).toBe('flclash-mesh');
+    expect(lastCandidateDevices?.[0].features.tailscale).toMatchObject({
+      hostname: 'mesh-server-renamed',
+      outputMode: 'flclash-mesh',
+    });
+  });
+
+  it('409s switching to flclash-mesh while additional instances exist and adding instances while in flclash-mesh mode', async () => {
+    const withExtra = device({
+      name: 'server',
+      features: {
+        tailscale: legacyFeature(),
+        tailscaleInstances: [serviceFeature()],
+      },
+    });
+    setBracketSnapshot([withExtra]);
+
+    const switchError = await putDeviceTailscaleFeature(PROFILE_ID, withExtra.id, {
+      hostname: 'synthetic-legacy',
+      outputMode: 'flclash-mesh',
+    }).catch((e: unknown) => e);
+    expect(statusOf(switchError)).toBe(409);
+    expect(mocks.commitDeviceChanges).not.toHaveBeenCalled();
+
+    const withMesh = device({
+      name: 'server',
+      features: {
+        tailscale: legacyFeature({ outputMode: 'flclash-mesh' }),
+      },
+    });
+    setBracketSnapshot([withMesh]);
+
+    const createError = await createDeviceTailscaleInstance(PROFILE_ID, withMesh.id, {
+      hostname: 'synthetic-extra',
+      routeMode: 'service',
+      serviceRoutes: [{ ip: '100.100.1.2', port: 443 }],
+    }).catch((e: unknown) => e);
+    expect(statusOf(createError)).toBe(409);
+    expect(mocks.commitDeviceChanges).not.toHaveBeenCalled();
+  });
 });
 
 /* ─── 撤销 ──────────────────────────────────────────────────────────── */

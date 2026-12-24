@@ -125,6 +125,16 @@ export const TailscaleRouteModeSchema = z.enum(['cidr', 'service']);
 
 export type TailscaleRouteMode = z.infer<typeof TailscaleRouteModeSchema>;
 
+export const TailscaleOutputModeSchema = z.enum(['mihomo', 'flclash-mesh']);
+
+export type TailscaleOutputMode = z.infer<typeof TailscaleOutputModeSchema>;
+
+export function tailscaleOutputMode(
+  feature: Pick<TailscaleDeviceFeature, 'outputMode'>,
+): TailscaleOutputMode {
+  return feature.outputMode ?? 'mihomo';
+}
+
 /**
  * Shape of one persisted instance, before the cross-field routing checks.
  *
@@ -152,6 +162,7 @@ const TailscaleDeviceFeatureShape = z
     exitNodeAllowLanAccess: z.boolean().default(false),
     nodeName: FeatureGeneratedNameSchema.optional(),
     groupName: FeatureGeneratedNameSchema.optional(),
+    outputMode: TailscaleOutputModeSchema.optional(),
     /**
      * Explicit routing mode. Absent means the historical broad-tailnet mode
      * (the legacy slot) or service mode (any additional instance).
@@ -254,6 +265,13 @@ export const DeviceFeaturesSchema = z
 
     const instances = features.tailscaleInstances ?? [];
     if (instances.length === 0) return;
+    if (legacy && tailscaleOutputMode(legacy) === 'flclash-mesh') {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['tailscaleInstances'],
+        message: 'FlClash Mesh 模式仅支持单个顶层 mesh.tailscale，不能同时配置附加 Tailscale 实例',
+      });
+    }
     if ((legacy ? 1 : 0) + instances.length > MAX_TAILSCALE_INSTANCES_PER_DEVICE) {
       ctx.addIssue({
         code: 'custom',
@@ -263,6 +281,13 @@ export const DeviceFeaturesSchema = z
     }
     const seenIds = new Set<string>();
     instances.forEach((instance, index) => {
+      if (tailscaleOutputMode(instance) !== 'mihomo') {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['tailscaleInstances', index, 'outputMode'],
+          message: '附加实例仅支持 mihomo 输出模式',
+        });
+      }
       if (!instance.id) {
         ctx.addIssue({
           code: 'custom',
@@ -323,6 +348,7 @@ export type TailscaleDeviceFeatureUpdate = z.input<typeof TailscaleDeviceFeature
  * `routeMode` may only be spelled as `service`; it is forced on the server.
  */
 export const TailscaleInstanceCreateSchema = TailscaleDeviceFeatureUpdateSchema.extend({
+  outputMode: z.literal('mihomo').optional(),
   routeMode: z.literal('service').optional(),
   serviceRoutes: z.array(TailscaleServiceRouteSchema).min(1).max(64),
   /** Service mode and extra CIDRs are mutually exclusive. */
@@ -362,6 +388,7 @@ export const TailscaleInstanceUpdateSchema = z
     exitNodeAllowLanAccess: z.boolean().optional(),
     nodeName: FeatureGeneratedNameSchema.optional(),
     groupName: FeatureGeneratedNameSchema.optional(),
+    outputMode: z.literal('mihomo').optional(),
     routeMode: z.literal('service').optional(),
     serviceRoutes: z.array(TailscaleServiceRouteSchema).min(1).max(64).optional(),
     /** Service mode and extra CIDRs are mutually exclusive. */

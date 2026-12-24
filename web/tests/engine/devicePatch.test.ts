@@ -756,3 +756,184 @@ describe('device Tailscale group references', () => {
     expect(parsed['proxy-groups']).toContainEqual(expect.objectContaining({ name: 'Tailscale' }));
   });
 });
+
+describe('device Tailscale flclash-mesh outputMode', () => {
+  const MINIMAL_NO_PROXIES = `mixed-port: 7890
+mode: rule
+rules:
+  - MATCH,DIRECT
+`;
+
+  it('emits top-level mesh.tailscale and TAILSCALE CIDR rules without creating proxies or proxy-groups', () => {
+    const out = buildDeviceConfig(MINIMAL_NO_PROXIES, {}, 'server', {
+      tailscale: tailscaleFixture({
+        outputMode: 'flclash-mesh',
+        hostname: 'mesh-node',
+        authKey: 'tskey-mesh-secret',
+        controlUrl: 'https://headscale.example.com',
+        stateDir: './ts-custom',
+        ephemeral: true,
+        acceptRoutes: true,
+        udp: false,
+        exitNode: '100.64.0.9',
+        exitNodeAllowLanAccess: true,
+        extraCidrs: ['10.23.0.0/16'],
+      }),
+    } as never);
+
+    const parsed = parse(out) as Record<string, unknown> & {
+      mesh: { tailscale: Record<string, unknown> };
+      rules: string[];
+    };
+    expect(parsed).not.toHaveProperty('proxies');
+    expect(parsed).not.toHaveProperty('proxy-groups');
+    expect(parsed.mesh.tailscale).toEqual({
+      enable: true,
+      hostname: 'mesh-node',
+      'auth-key': 'tskey-mesh-secret',
+      'control-url': 'https://headscale.example.com',
+      'state-dir': './ts-custom',
+      ephemeral: true,
+      'accept-routes': true,
+      'exit-node': '100.64.0.9',
+      'exit-node-allow-lan-access': true,
+    });
+    expect(parsed.mesh.tailscale).not.toHaveProperty('udp');
+    expect(parsed.mesh.tailscale).not.toHaveProperty('inbound');
+    expect(parsed.mesh.tailscale).not.toHaveProperty('name');
+    expect(parsed.mesh.tailscale).not.toHaveProperty('type');
+    expect(parsed.rules).toEqual([
+      'IP-CIDR,100.64.0.0/10,TAILSCALE,no-resolve',
+      'IP-CIDR,10.23.0.0/16,TAILSCALE,no-resolve',
+      'MATCH,DIRECT',
+    ]);
+
+    const redacted = redactRenderedYaml(out);
+    expect(redacted).not.toContain('tskey-mesh-secret');
+    expect(parse(redacted)).toMatchObject({
+      mesh: { tailscale: { 'auth-key': '***' } },
+    });
+  });
+
+  it('routes service-mode rules to TAILSCALE and preserves existing sibling mesh keys', () => {
+    const sharedWithMesh = `${SHARED}mesh:
+  keep: true
+`;
+    const out = buildDeviceConfig(sharedWithMesh, {}, 'server', {
+      tailscale: tailscaleFixture({
+        outputMode: 'flclash-mesh',
+        hostname: 'mesh-svc',
+        routeMode: 'service',
+        serviceRoutes: [
+          { ip: '100.100.1.2', port: 443 },
+          { ip: 'fd7a:115c:a1e0::1', port: 8443 },
+        ],
+      }),
+    } as never);
+    const parsed = parse(out) as TailscaleRender & {
+      mesh: { keep: boolean; tailscale: Record<string, unknown> };
+    };
+    expect(parsed.proxies).toEqual([]);
+    expect(parsed['proxy-groups']).toEqual([]);
+    expect(parsed.mesh.keep).toBe(true);
+    expect(parsed.mesh.tailscale.enable).toBe(true);
+    expect(parsed.mesh.tailscale).not.toHaveProperty('udp');
+    expect(parsed.mesh.tailscale).not.toHaveProperty('inbound');
+    expect(parsed.rules).toEqual([
+      'AND,((IP-CIDR,100.100.1.2/32,no-resolve),(DST-PORT,443)),TAILSCALE',
+      'AND,((IP-CIDR6,fd7a:115c:a1e0::1/128,no-resolve),(DST-PORT,8443)),TAILSCALE',
+      'MATCH,DIRECT',
+    ]);
+  });
+
+  it('replaces a null top-level mesh key cleanly', () => {
+    const out = buildDeviceConfig(`${MINIMAL_NO_PROXIES}mesh: null\n`, {}, 'server', {
+      tailscale: tailscaleFixture({ outputMode: 'flclash-mesh', hostname: 'mesh-null' }),
+    } as never);
+    const parsed = parse(out) as { mesh: { tailscale: Record<string, unknown> } };
+    expect(parsed.mesh.tailscale).toMatchObject({ enable: true, hostname: 'mesh-null' });
+  });
+
+  it('rejects mesh.tailscale conflicts, invalid mesh type, legacy tailscale proxies, and multiple instances', () => {
+    const withMeshTailscale = `${SHARED}mesh:\n  tailscale:\n    enable: true\n`;
+    expect(
+      issueOf(() =>
+        buildDeviceConfig(withMeshTailscale, {}, 'server', {
+          tailscale: tailscaleFixture({ outputMode: 'flclash-mesh' }),
+        } as never),
+      ).code,
+    ).toBe('device_tailscale_mesh_conflict');
+
+    expect(
+      issueOf(() =>
+        buildDeviceConfig(`${SHARED}mesh: invalid\n`, {}, 'server', {
+          tailscale: tailscaleFixture({ outputMode: 'flclash-mesh' }),
+        } as never),
+      ).code,
+    ).toBe('device_feature_section_invalid');
+
+    const withLegacyProxy = SHARED.replace(
+      'proxies: []',
+      'proxies:\n  - {name: old-ts, type: tailscale, hostname: old}',
+    );
+    expect(
+      issueOf(() =>
+        buildDeviceConfig(withLegacyProxy, {}, 'server', {
+          tailscale: tailscaleFixture({ outputMode: 'flclash-mesh' }),
+        } as never),
+      ).code,
+    ).toBe('device_tailscale_legacy_conflict');
+
+    expect(
+      issueOf(() =>
+        buildDeviceConfig(SHARED, {}, 'server', {
+          tailscale: tailscaleFixture({ outputMode: 'flclash-mesh', hostname: 'mesh-primary' }),
+          tailscaleInstances: [
+            {
+              id: EXTRA_INSTANCE_ID,
+              hostname: 'extra-ts',
+              routeMode: 'service',
+              serviceRoutes: [{ ip: '100.100.1.2', port: 443 }],
+              acceptRoutes: true,
+              udp: true,
+              ephemeral: false,
+              exitNodeAllowLanAccess: false,
+              extraCidrs: [],
+            },
+          ],
+        } as never),
+      ).code,
+    ).toBe('device_tailscale_flclash_mesh_single_instance');
+
+    expect(
+      issueOf(() =>
+        buildDeviceConfig(SHARED, {}, 'server', {
+          tailscaleInstances: [
+            {
+              id: EXTRA_INSTANCE_ID,
+              hostname: 'extra-ts',
+              outputMode: 'flclash-mesh',
+              routeMode: 'service',
+              serviceRoutes: [{ ip: '100.100.1.2', port: 443 }],
+              acceptRoutes: true,
+              udp: true,
+              ephemeral: false,
+              exitNodeAllowLanAccess: false,
+              extraCidrs: [],
+            },
+          ],
+        } as never),
+      ).code,
+    ).toBe('device_tailscale_instance_output_mode_invalid');
+  });
+
+  it('keeps explicit mihomo outputMode identical to omitted outputMode', () => {
+    const omitted = buildDeviceConfig(SHARED, {}, 'server', {
+      tailscale: tailscaleFixture({ hostname: 'same-host' }),
+    } as never);
+    const explicit = buildDeviceConfig(SHARED, {}, 'server', {
+      tailscale: tailscaleFixture({ hostname: 'same-host', outputMode: 'mihomo' }),
+    } as never);
+    expect(explicit).toBe(omitted);
+  });
+});
