@@ -156,4 +156,28 @@ describe('TailscaleCard outputMode', () => {
     const addInstanceBtn = screen.getByRole('button', { name: '新增实例' }) as HTMLButtonElement;
     expect(addInstanceBtn.disabled).toBe(true);
   });
+
+  it('keeps adding instances disabled when a saved flclash-mesh device is toggled to mihomo in an unsaved draft', () => {
+    mockFeature = {
+      hostname: 'stored-mesh',
+      outputMode: 'flclash-mesh',
+      hasAuthKey: false,
+      acceptRoutes: true,
+      udp: true,
+      ephemeral: false,
+      exitNodeAllowLanAccess: false,
+      extraCidrs: [],
+    };
+
+    render(<TailscaleCard profileId="p1" device={DEVICE} isTemplate={false} />);
+
+    const addInstanceBtn = screen.getByRole('button', { name: '新增实例' }) as HTMLButtonElement;
+    expect(addInstanceBtn.disabled).toBe(true);
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Mihomo' }));
+
+    expect(screen.getByText('UDP 转发')).toBeTruthy();
+    expect(addInstanceBtn.disabled).toBe(true);
+    expect(screen.getByText(/请先保存切换为 Mihomo 后再新增附加实例/)).toBeTruthy();
+  });
 });

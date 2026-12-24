@@ -497,7 +497,14 @@ export function TailscaleCard({
               profileId={profileId}
               device={{ id: device.id, name: device.name }}
               isTemplate={isTemplate}
-              disabledByFlclashMesh={(form?.outputMode ?? feature?.outputMode) === 'flclash-mesh'}
+              disabledByFlclashMesh={
+                form?.outputMode === 'flclash-mesh' || feature?.outputMode === 'flclash-mesh'
+              }
+              flclashMeshPendingSave={
+                feature?.outputMode === 'flclash-mesh' &&
+                !!form &&
+                form.outputMode !== 'flclash-mesh'
+              }
             />
           </div>
         )}

@@ -442,11 +442,13 @@ export function AdditionalInstances({
   device,
   isTemplate,
   disabledByFlclashMesh = false,
+  flclashMeshPendingSave = false,
 }: {
   profileId: string;
   device: { id: string; name: string };
   isTemplate: boolean;
   disabledByFlclashMesh?: boolean;
+  flclashMeshPendingSave?: boolean;
 }) {
   const key = keys.scoped(profileId, `device-ts-instances:${device.id}`);
   const query = useQuery<InstanceSummary>(key, () =>
@@ -514,7 +516,9 @@ export function AdditionalInstances({
 
       {disabledByFlclashMesh && (
         <p className="rounded-lg border border-line bg-surface-2/60 px-3 py-2 text-xs text-ink-3">
-          当前为 FlClash Mesh 模式，仅支持单个顶层 mesh.tailscale，无法新增附加实例。
+          {flclashMeshPendingSave
+            ? '当前已保存为 FlClash Mesh 模式，请先保存切换为 Mihomo 后再新增附加实例。'
+            : '当前为 FlClash Mesh 模式，仅支持单个顶层 mesh.tailscale，无法新增附加实例。'}
         </p>
       )}
 
