@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { TailscaleDeviceFeature } from '@/schemas/device';
 import { parse } from 'yaml';
 import {
   MANAGED_PATCH_KEYS,
@@ -447,7 +448,9 @@ proxies:
 
 const EXTRA_INSTANCE_ID = '22222222-2222-4222-8222-222222222222';
 
-function tailscaleFixture(over: Record<string, unknown> = {}) {
+function tailscaleFixture(
+  over: Partial<TailscaleDeviceFeature> = {},
+): TailscaleDeviceFeature {
   return {
     hostname: 'synthetic-ts',
     acceptRoutes: true,
@@ -779,7 +782,7 @@ rules:
         exitNodeAllowLanAccess: true,
         extraCidrs: ['10.23.0.0/16'],
       }),
-    } as never);
+    });
 
     const parsed = parse(out) as Record<string, unknown> & {
       mesh: { tailscale: Record<string, unknown> };
@@ -829,7 +832,7 @@ rules:
           { ip: 'fd7a:115c:a1e0::1', port: 8443 },
         ],
       }),
-    } as never);
+    });
     const parsed = parse(out) as TailscaleRender & {
       mesh: { keep: boolean; tailscale: Record<string, unknown> };
     };
@@ -849,7 +852,7 @@ rules:
   it('replaces a null top-level mesh key cleanly', () => {
     const out = buildDeviceConfig(`${MINIMAL_NO_PROXIES}mesh: null\n`, {}, 'server', {
       tailscale: tailscaleFixture({ outputMode: 'flclash-mesh', hostname: 'mesh-null' }),
-    } as never);
+    });
     const parsed = parse(out) as { mesh: { tailscale: Record<string, unknown> } };
     expect(parsed.mesh.tailscale).toMatchObject({ enable: true, hostname: 'mesh-null' });
   });
@@ -860,7 +863,7 @@ rules:
       issueOf(() =>
         buildDeviceConfig(withMeshTailscale, {}, 'server', {
           tailscale: tailscaleFixture({ outputMode: 'flclash-mesh' }),
-        } as never),
+        }),
       ).code,
     ).toBe('device_tailscale_mesh_conflict');
 
@@ -868,7 +871,7 @@ rules:
       issueOf(() =>
         buildDeviceConfig(`${SHARED}mesh: invalid\n`, {}, 'server', {
           tailscale: tailscaleFixture({ outputMode: 'flclash-mesh' }),
-        } as never),
+        }),
       ).code,
     ).toBe('device_feature_section_invalid');
 
@@ -880,7 +883,7 @@ rules:
       issueOf(() =>
         buildDeviceConfig(withLegacyProxy, {}, 'server', {
           tailscale: tailscaleFixture({ outputMode: 'flclash-mesh' }),
-        } as never),
+        }),
       ).code,
     ).toBe('device_tailscale_legacy_conflict');
 
@@ -901,7 +904,7 @@ rules:
               extraCidrs: [],
             },
           ],
-        } as never),
+        }),
       ).code,
     ).toBe('device_tailscale_flclash_mesh_single_instance');
 
@@ -922,7 +925,7 @@ rules:
               extraCidrs: [],
             },
           ],
-        } as never),
+        }),
       ).code,
     ).toBe('device_tailscale_instance_output_mode_invalid');
   });
@@ -930,10 +933,10 @@ rules:
   it('keeps explicit mihomo outputMode identical to omitted outputMode', () => {
     const omitted = buildDeviceConfig(SHARED, {}, 'server', {
       tailscale: tailscaleFixture({ hostname: 'same-host' }),
-    } as never);
+    });
     const explicit = buildDeviceConfig(SHARED, {}, 'server', {
       tailscale: tailscaleFixture({ hostname: 'same-host', outputMode: 'mihomo' }),
-    } as never);
+    });
     expect(explicit).toBe(omitted);
   });
 });

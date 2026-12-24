@@ -848,6 +848,19 @@ function validatePatchedHeader(
   }
 }
 
+const CROSS_SECTION_VALIDATION_KEYS = ['sub-rules', 'mesh'] as const;
+
+function touchesCrossSectionValidationKey(patch: PatchObject): boolean {
+  return CROSS_SECTION_VALIDATION_KEYS.some((key) => Object.hasOwn(patch, key));
+}
+
+function hasUnmanagedCrossSectionKey(split: SplitSharedYamlResult): boolean {
+  return CROSS_SECTION_VALIDATION_KEYS.some((key) => {
+    const index = split.keyToSegmentIndex.get(key);
+    return index !== undefined && split.segments[index]?.kind === 'unmanaged';
+  });
+}
+
 /**
  * Header-only fast path for `buildDeviceConfig`.
  *
@@ -867,15 +880,7 @@ function tryBuildDeviceConfigHeaderOnly(
     return null;
   }
 
-  // Guardrail B5(b): `sub-rules` is not in MANAGED_PATCH_KEYS and participates
-  // in cross-section rule/policy/rule-set/DAG validation → full pipeline.
-  if (Object.hasOwn(patch, 'sub-rules')) {
-    return null;
-  }
-
-  // `mesh.tailscale.enable` controls whether `TAILSCALE` is valid in rules and
-  // reserved across proxies/proxy-groups → full pipeline whenever patched.
-  if (Object.hasOwn(patch, 'mesh')) {
+  if (touchesCrossSectionValidationKey(patch)) {
     return null;
   }
 
@@ -890,9 +895,7 @@ function tryBuildDeviceConfigHeaderOnly(
   // `validateFinalRenderedConfig` / previous device, or validated once now).
   let metadata = options?.sharedMetadata ?? getCachedValidatedSharedConfigMetadata(sharedYaml);
   if (!metadata) {
-    // Cold validation strips unmanaged keys (including `mesh`), which would
-    // evaluate `TAILSCALE` without the shared `mesh.tailscale.enable` flag.
-    if (split.keyToSegmentIndex.has('mesh')) {
+    if (hasUnmanagedCrossSectionKey(split)) {
       return null;
     }
     const managedYaml = buildManagedAndSubRulesYaml(split);
