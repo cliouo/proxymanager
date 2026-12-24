@@ -873,6 +873,12 @@ function tryBuildDeviceConfigHeaderOnly(
     return null;
   }
 
+  // `mesh.tailscale.enable` controls whether `TAILSCALE` is valid in rules and
+  // reserved across proxies/proxy-groups → full pipeline whenever patched.
+  if (Object.hasOwn(patch, 'mesh')) {
+    return null;
+  }
+
   // Guardrail B5(a)-(b): order-independent O(lines) split; returns `null` on
   // anchors/aliases/merge keys/tags/multiline flow or quotes/duplicates/etc.
   const split = splitSharedYamlSections(sharedYaml);
@@ -884,6 +890,11 @@ function tryBuildDeviceConfigHeaderOnly(
   // `validateFinalRenderedConfig` / previous device, or validated once now).
   let metadata = options?.sharedMetadata ?? getCachedValidatedSharedConfigMetadata(sharedYaml);
   if (!metadata) {
+    // Cold validation strips unmanaged keys (including `mesh`), which would
+    // evaluate `TAILSCALE` without the shared `mesh.tailscale.enable` flag.
+    if (split.keyToSegmentIndex.has('mesh')) {
+      return null;
+    }
     const managedYaml = buildManagedAndSubRulesYaml(split);
     if (managedYaml === '') {
       metadata = EMPTY_SHARED_METADATA;

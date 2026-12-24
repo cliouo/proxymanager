@@ -672,6 +672,69 @@ rules:
     expect(withMeta).toBe(withoutMeta);
     expect(parse(withMeta)).toEqual(parse(buildDeviceConfigFull(BASE_SHARED, patch, 'iphone')));
   });
+
+  it('keeps header-only parity for mesh.tailscale configs on unrelated patches and mesh overrides', () => {
+    const meshShared = `mesh:
+  tailscale:
+    enable: true
+${BASE_SHARED.replace('  - MATCH,Proxy', '  - IP-CIDR,100.64.0.0/10,TAILSCALE,no-resolve\n  - MATCH,Proxy')}`;
+    const sharedMetadata = validateFinalRenderedConfigWithMetadata(meshShared);
+    validateFinalRenderedConfig(meshShared);
+
+    const unrelatedPatch = { 'mixed-port': 7899 };
+    const warmUnrelated = runAndCapture(() =>
+      buildDeviceConfig(meshShared, unrelatedPatch, 'laptop', undefined, { sharedMetadata }),
+    );
+    const fullUnrelated = runAndCapture(() =>
+      buildDeviceConfigFull(meshShared, unrelatedPatch, 'laptop'),
+    );
+    expect(warmUnrelated.ok).toBe(true);
+    expect(fullUnrelated.ok).toBe(true);
+    if (warmUnrelated.ok && fullUnrelated.ok) {
+      expect(warmUnrelated.parsed).toEqual(fullUnrelated.parsed);
+    }
+    assertExactParity(meshShared, unrelatedPatch, 'laptop');
+
+    for (const meshPatch of [
+      { mesh: { tailscale: { enable: false } } },
+      { mesh: null },
+    ]) {
+      const fast = runAndCapture(() =>
+        buildDeviceConfig(meshShared, meshPatch, 'laptop', undefined, { sharedMetadata }),
+      );
+      const legacy = runAndCapture(() =>
+        buildDeviceConfigFull(meshShared, meshPatch, 'laptop'),
+      );
+      expect(fast.ok).toBe(false);
+      expect(legacy.ok).toBe(false);
+      if (!fast.ok && !legacy.ok) {
+        expect(fast.code).toBe('device_patch_final_invalid');
+        expect(fast).toEqual(legacy);
+      }
+      assertExactParity(meshShared, meshPatch, 'laptop');
+    }
+  });
+
+  it('rejects cold mesh.tailscale collision with a proxy-group named TAILSCALE identically', () => {
+    const collidingShared = `mesh:
+  tailscale:
+    enable: true
+mixed-port: 7890
+proxies: []
+proxy-groups:
+  - name: TAILSCALE
+    type: select
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,TAILSCALE
+`;
+    const outcome = assertExactParity(collidingShared, { 'mixed-port': 7891 }, 'tablet');
+    expect(outcome.ok).toBe(false);
+    if (!outcome.ok) {
+      expect(outcome.code).toBe('device_patch_final_invalid');
+    }
+  });
 });
 
 describe('seeded randomized fuzz parity (24 randomized cases)', () => {
