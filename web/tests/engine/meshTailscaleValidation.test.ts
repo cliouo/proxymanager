@@ -41,6 +41,50 @@ describe('mesh.tailscale built-in TAILSCALE policy validation', () => {
     expect(() => validateFinalRenderedConfig(yaml)).not.toThrow();
   });
 
+  it('accepts TAILSCALE in OR and NOT logic rules when enabled', () => {
+    const yaml = renderYaml({
+      mesh: ENABLED_MESH,
+      rules: `rules:
+  - OR,((DOMAIN,svc.internal),(IP-CIDR,100.64.0.0/10,no-resolve)),${MESH_TAILSCALE_BUILTIN_POLICY}
+  - NOT,((DOMAIN,public.example)),${MESH_TAILSCALE_BUILTIN_POLICY}
+  - MATCH,DIRECT`,
+    });
+
+    expect(() => validateFinalRenderedConfig(yaml)).not.toThrow();
+  });
+
+  it.each([
+    [
+      'OR logic rule when mesh absent',
+      undefined,
+      `OR,((DOMAIN,svc.internal),(IP-CIDR,100.64.0.0/10,no-resolve)),${MESH_TAILSCALE_BUILTIN_POLICY}`,
+    ],
+    [
+      'OR logic rule when mesh.tailscale.enable false',
+      'mesh:\n  tailscale:\n    enable: false',
+      `OR,((DOMAIN,svc.internal),(IP-CIDR,100.64.0.0/10,no-resolve)),${MESH_TAILSCALE_BUILTIN_POLICY}`,
+    ],
+    [
+      'NOT logic rule when mesh absent',
+      undefined,
+      `NOT,((DOMAIN,public.example)),${MESH_TAILSCALE_BUILTIN_POLICY}`,
+    ],
+    [
+      'NOT logic rule when mesh.tailscale.enable false',
+      'mesh:\n  tailscale:\n    enable: false',
+      `NOT,((DOMAIN,public.example)),${MESH_TAILSCALE_BUILTIN_POLICY}`,
+    ],
+  ])('rejects TAILSCALE in %s', (_label, mesh, rule) => {
+    const yaml = renderYaml({
+      mesh,
+      rules: `rules:
+  - ${rule}
+  - MATCH,DIRECT`,
+    });
+
+    expect(() => validateFinalRenderedConfig(yaml)).toThrow(/policy is missing/);
+  });
+
   it.each([
     ['mesh absent', undefined],
     ['mesh.tailscale empty', 'mesh:\n  tailscale: {}'],
