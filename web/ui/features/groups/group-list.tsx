@@ -211,7 +211,7 @@ export function GroupList() {
 
   return (
     <div className="flex flex-col overflow-hidden rounded-xl border border-line bg-surface shadow-xs @3xl/main:max-h-[calc(100dvh-48px)]">
-      <div className="flex flex-col gap-2.5 border-b border-line p-3">
+      <div className="flex shrink-0 flex-col gap-2.5 border-b border-line p-3">
         <div className="flex items-center justify-between gap-2">
           <div className="text-[13px] font-semibold text-ink">
             全部线路 <span className="tnum ml-0.5 font-normal text-ink-3">{ws.book.data ? ws.groups.length : ''}</span>
@@ -227,6 +227,7 @@ export function GroupList() {
         label="策略组列表"
         summary={`共 ${ws.groups.length} 个策略组${results ? `（匹配 ${results.length} 个）` : ''}`}
         items={dataViewItems}
+        className="flex min-h-0 flex-1 flex-col"
       >
       <div ref={listRef} onKeyDown={onKeyDown} className="min-h-0 flex-1 overflow-y-auto p-1.5">
         {loading ? (
@@ -286,7 +287,7 @@ export function GroupList() {
       </DataView>
 
       {ws.groups.length > 1 && !results && (
-        <div className="hidden items-center gap-1.5 border-t border-line px-3 py-2 text-[11px] text-ink-3 @3xl/main:flex">
+        <div className="hidden shrink-0 items-center gap-1.5 border-t border-line px-3 py-2 text-[11px] text-ink-3 @3xl/main:flex">
           拖动或 <Kbd>⌥</Kbd>
           <Kbd>↑↓</Kbd> 调整顺序，客户端里按这个顺序显示
         </div>
